@@ -72,6 +72,7 @@ static void sprite_init(void) {
 static s32 px, py;          // jet position in the 1024 px world, 8.8
 static s32 yaw, camYaw;     // unbounded; only the low 16 bits matter for sin/cos
 static s32 yawRate;           // turn smoothing (no throttle: full speed always)
+static int alt;             // altitude 0..ALT_MAX: UP climbs, DOWN dives
 static u16 prevK;           // previous frame keys, for double-tap edges
 static int tapDir, tapFrame, uiFrame;   // snap-turn double-tap state
 
@@ -79,6 +80,9 @@ static void update(void) {
     u16 k = (u16)(~REG_KEYINPUT & 0x3FF);
     int turn = ((k & KEY_RIGHT) ? 1 : 0) - ((k & KEY_LEFT) ? 1 : 0);
     uiFrame++;
+
+    if ((k & KEY_UP) && !(k & KEY_DOWN)) { if (alt < ALT_MAX) alt += 2; }
+    else if ((k & KEY_DOWN) && !(k & KEY_UP)) { if (alt > 0) alt -= 2; }
 
     // double-tap left/right: instant 180 to get back behind your tail
     int rEdge = (k & KEY_RIGHT) && !(prevK & KEY_RIGHT);
@@ -109,14 +113,18 @@ static void update(void) {
     if (yaw < -5 * 65536) { yaw += 5 * 65536; camYaw += 3 * 65536; }
 }
 
-// call right after VBlank starts
+// call right after VBlank starts; the affine matrix scales with altitude
+// (zoom out as you climb) while keeping the jet fixed on screen
 static void apply(void) {
     // background: screen up points along camYaw, and the jet's world position lands on (JX, JY)
     s32 c = icos(camYaw), s = isin(camYaw);
-    REG_BG2PA = (s16)c;  REG_BG2PB = (s16)-s;
-    REG_BG2PC = (s16)s;  REG_BG2PD = (s16)c;
-    REG_BG2X = px - (c * JX - s * JY);
-    REG_BG2Y = py - (s * JX + c * JY);
+    int zf = alt_zoom(alt);               // 8.8 fixed, 256 = 1x
+    s32 pa = (c * 256) / zf, pb = -(s * 256) / zf;
+    s32 pc = (s * 256) / zf, pd = (c * 256) / zf;
+    REG_BG2PA = (s16)pa;  REG_BG2PB = (s16)pb;
+    REG_BG2PC = (s16)pc;  REG_BG2PD = (s16)pd;
+    REG_BG2X = px - (pa * JX - pb * JY);
+    REG_BG2Y = py - (pc * JX + pd * JY);
 
     // sprite: rotated by the jet's heading relative to the camera
     s32 phi = yaw - camYaw;
@@ -148,7 +156,7 @@ int main(void) {
 
     for (;;) {
         if (!game_is_over()) update();
-        if (game_update(px, py, yaw, camYaw)) {   // START on game over
+        if (game_update(px, py, yaw, camYaw, alt)) {   // START on game over
 #ifdef WORLD_SPAWN_X
             px = WORLD_SPAWN_X << 8;
             py = WORLD_SPAWN_Y << 8;
@@ -156,6 +164,7 @@ int main(void) {
             px = py = (WORLD_PX / 2) << 8;
 #endif
             yaw = camYaw = yawRate = 0;
+            alt = 0;
         }
         vsync();
         apply();

@@ -44,5 +44,6 @@ docker run --rm -v "$PWD":/work -w /work devkitpro/devkitarm make
 - `source/sysbase.c` — defines `fake_heap_end` for `gba_crt0.s` (no libgba linked)
 - `include/` — `gba.h` registers, `world.h`, `sin_lut.h`
 - `tools/gen_sin.py` — generates the sine table
+- `tools/export-gba.ts` — exports art from the web scene repo (run with `tsx` there, see header comment); writes `include/jet_sprite.h`, `source/jet_sprite.c`, `include/world_data.h`, `source/world_data.c`. The ROM auto-uses them when present (`HAVE_JET_ART` / `HAVE_WORLD_DATA`) and falls back to placeholder art/noise otherwise.
 - `flake.nix` — toolchain: `gcc-arm-embedded`, custom `gbafix` (gba-tools 1.2.0),
   `gba-toolchain` (devkitarm-crtls specs + linker script + crt0), `mgba`/`sameboy`

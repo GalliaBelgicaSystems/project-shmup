@@ -1,5 +1,17 @@
 #include "world.h"
 
+#ifdef HAVE_WORLD_DATA
+
+void world_init(u32 seed) {
+    (void)seed;
+    for (int i = 0; i < 64; i++) BG_PAL[i] = WORLD_PAL[i];
+    for (int i = 0; i < WORLD_NTILES * 32; i++) VRAM[i] = WORLD_TILES_DATA[i];   // charblock 0
+    volatile u16 *map = VRAM + (8 * 0x800) / 2;                                  // screenblock 8
+    for (int i = 0; i < WORLD_TILES * WORLD_TILES / 2; i++) map[i] = WORLD_MAP[i];
+}
+
+#else  // placeholder terrain
+
 // tile ids = materials: 0 deep, 1 shallow, 2 sand, 3 grass, 4 trees, 5 rock, 6 snow
 #define NTILES 7
 
@@ -66,3 +78,5 @@ void world_init(u32 seed) {
             map[y * (WORLD_TILES / 2) + x / 2] =
                 (u16)(tile_at(x, y, seed) | (tile_at(x + 1, y, seed) << 8));
 }
+
+#endif

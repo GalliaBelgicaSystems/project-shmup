@@ -7,8 +7,13 @@
 #include "sin_lut.h"
 #include "world.h"
 
+#if __has_include("jet_sprite.h")
+#include "jet_sprite.h"
+#define HAVE_JET_ART 1
+#endif
+
 // flight tuning (scene.ts defaults, converted to per-frame fixed point at 60 fps)
-#define SPEED      393    // 92 px/s, 8.8 px per frame
+#define SPEED      (393 / WORLD_SCALE)   // 92 web px/s as 8.8 px per frame, halved with the half-scale world
 #define MAX_RATE   217    // agility 1.25 rad/s, in angle units per frame
 #define CAM_NUM    3      // cameraFollow 0.6 = 3/5
 #define CAM_DEN    5
@@ -19,6 +24,7 @@
 static inline s32 isin(s32 a) { return SIN_LUT[((u32)a >> 8) & 255]; }
 static inline s32 icos(s32 a) { return SIN_LUT[(((u32)a >> 8) + 64) & 255]; }
 
+#ifndef HAVE_JET_ART
 // ── placeholder jet art: 32x32, 4 bpp, drawn top-down with the nose up
 static int in_jet(int x, int y) {
     int dx = (2 * x - 31); if (dx < 0) dx = -dx;
@@ -35,7 +41,13 @@ static int jet_colour(int x, int y) {                      // 0 clear, 1 body, 2
     if (y >= 14 && dx >= 24) return 3;
     return 1;
 }
+#endif
+
 static void sprite_init(void) {
+#ifdef HAVE_JET_ART
+    for (int i = 0; i < 16; i++) OBJ_PAL[i] = JET_SPR_PAL[i];
+    for (int i = 0; i < 256; i++) OBJ_VRAM[i] = JET_SPR_TILES[i];
+#else
     OBJ_PAL[1] = RGB15(10, 11, 13);   // body
     OBJ_PAL[2] = RGB15(4, 17, 20);    // canopy
     OBJ_PAL[3] = RGB15(30, 11, 2);    // accent
@@ -50,6 +62,7 @@ static void sprite_init(void) {
             int sh = (x & 3) * 4;
             OBJ_VRAM[at] = (u16)((OBJ_VRAM[at] & ~(15 << sh)) | (c << sh));
         }
+#endif
     for (int i = 0; i < 128; i++) OAM[i * 4] = 0x0200;      // hide every sprite
     OAM[0] = (u16)(((JY - 32) & 0xFF) | (3 << 8));           // sprite 0: affine, double-size box (64x64)
     OAM[1] = (u16)(((JX - 32) & 0x1FF) | (2 << 14));         // 32x32, affine group 0
@@ -108,7 +121,12 @@ int main(void) {
     world_init(7);
     sprite_init();
     REG_BG2CNT = BG2_AFFINE_1024;
+#ifdef WORLD_SPAWN_X
+    px = WORLD_SPAWN_X << 8;
+    py = WORLD_SPAWN_Y << 8;
+#else
     px = py = (WORLD_PX / 2) << 8;
+#endif
     REG_DISPCNT = DCNT_MODE2 | DCNT_BG2 | DCNT_OBJ | DCNT_OBJ_1D;
 
     for (;;) {

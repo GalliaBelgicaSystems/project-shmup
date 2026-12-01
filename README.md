@@ -57,7 +57,7 @@ docker run --rm -v "$PWD":/work -w /work devkitpro/devkitarm make
 - `source/main.c` — game loop, jet sprite, camera
 - `source/game.c` — shooter layer: bullets, homing enemies, collisions,
   score/lives HUD, game over/restart (`include/game.h`)
-- `source/world.c` — prefab world placement into VRAM (seeded 3x3 chunks, 1-cell water gutters)
+- `source/world.c` — seeded material clusters (islets → continents) resolved to coast tiles
 - `source/sysbase.c` — defines `fake_heap_end` for `gba_crt0.s` (no libgba linked)
 - `include/` — `gba.h` registers, `world.h`, `sin_lut.h`
 - `assets/kenney/` — ship/tile PNGs + `License.txt` (CC0, see Art below)
@@ -66,10 +66,10 @@ docker run --rm -v "$PWD":/work -w /work devkitpro/devkitarm make
   (`include/jet_sprite.h`, `source/jet_sprite.c`,
   `include/game_sprites.h`, `source/game_sprites.c`;
   shared 15-colour OBJ palette; run from repo root after changing art)
-- `tools/kenneyterrain.py` — converts Kenney terrain to a prefab tileset
-  (`include/world_tiles.h`, `source/world_tiles.c`: 5 designed + 3 mirrored
-  3x3 chunks, 56 Kenney tiles = 224 GBA tiles, 19-colour shared BG palette;
-  run from repo root after changing art)
+- `tools/kenneyterrain.py` — converts Kenney terrain to prefabs + a
+  material/coast lookup (`include/world_tiles.h`, `source/world_tiles.c`:
+  5 designed + 3 mirrored 3x3 chunks, 56 Kenney tiles = 224 GBA tiles,
+  19-colour shared BG palette; run from repo root after changing art)
 - `flake.nix` — toolchain: `gcc-arm-embedded`, custom `gbafix` (gba-tools 1.2.0),
   `gba-toolchain` (devkitarm-crtls specs + linker script + crt0), `mgba`/`sameboy`
 
@@ -81,12 +81,14 @@ Player = blue jet, enemies = red jets, bullets = yellow bolts, all sharing
 one 15-colour sprite palette built by `tools/kenney2gba.py`. The ground is a
 prefab world built by `tools/kenneyterrain.py`: designed 3x3 chunks copied
 verbatim from the sheet (grass island, grass pond, sand island, sand pond,
-forest island, plus horizontal mirrors) stamped by a seeded hash onto a deep-
-water field with a 1-cell water gutter. Placement is procedural; the chunk art
-is fixed and coherent. Grid is 64x64 logical cells of 16px; 56 Kenney tiles =
-224 of 256 GBA charblock tiles, 19 BG colours. No snow in the set — dropped.
-Road/house tiles are not used in this pass. Digits and life pips are still
-procedural.
+forest island, plus horizontal mirrors). `world.c` stamps their *materials*
+in overlapping clusters — 6 large continents, 30 medium islands, 45 small
+islets, 12 lakes — then resolves each cell to a coast/interior tile using
+an edge table derived from the prefabs. Coastlines are coherent, trees are
+scattered, land covers ~31% of the 64x64 logical grid of 16px cells. 56
+Kenney tiles = 224 of 256 GBA charblock tiles, 19 BG colours. No snow in
+the set — dropped. Road/house tiles are not used in this pass. Digits and
+life pips are still procedural.
 
 ## Missing data (not in this repo)
 

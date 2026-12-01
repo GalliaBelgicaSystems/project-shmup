@@ -10,69 +10,122 @@ void world_init(u32 seed) {
     for (int i = 0; i < WORLD_TILES * WORLD_TILES / 2; i++) map[i] = WORLD_MAP[i];
 }
 
-#else  // Kenney prefab path: curated 3x3 chunks placed on a water field
+#else  // Kenney prefab path: material clusters -> edge-tile coastlines
 
 #include "world_tiles.h"
 
-// logical grid: 64x64 cells of 16px (the affine map stays 128x128 bytes,
-// each Kenney tile occupying a 2x2 block of GBA tiles)
 #define LCELLS 64
-#define SLOT   4                 // prefab slot is 4 cells: 3 tile + 1 water gutter
-#define SLOTS  (LCELLS / SLOT)
 
-static u8 field[LCELLS * LCELLS];   // Kenney tile id per logical cell (4 KB)
+static u8 mat[LCELLS * LCELLS];     // material per logical cell (4 KB)
+static u8 field[LCELLS * LCELLS];   // resolved Kenney tile id per cell (4 KB)
+static u32 rng_state;
 
-static u32 hash(u32 x, u32 y, u32 seed) {
-    u32 h = x * 374761393u + y * 668265263u + seed * 2246822519u;
-    h = (h ^ (h >> 13)) * 1274126177u;
-    return h ^ (h >> 16);
+static const u8 grass_pf[] = {
+    P_GRASS_ISLAND, P_GRASS_ISLAND_M, P_FOREST_ISLAND, P_FOREST_ISLAND_M
+};
+static const u8 sand_pf[] = { P_SAND_ISLAND, P_SAND_ISLAND_M };
+
+static u32 rnd(void) {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    return rng_state >> 16;
 }
+static int rndn(int n) { return (int)(rnd() % (u32)n); }
 
 static int wrap_cell(int v) { return (v + LCELLS) & (LCELLS - 1); }
 
-// Pick a prefab for slot (sx,sy), or -1 for open water. The coarse hash on
-// sx>>2 / sy>>2 makes 4x4-slot regions land-heavy or ocean-heavy, so chunks
-// cluster instead of forming a uniform checkerboard.
-static int prefab_for(int sx, int sy, u32 seed) {
-    if (sx == 8 && sy == 8) return P_FOREST_ISLAND;  // interesting spawn
-    int region = (int)(hash((u32)(sx >> 2), (u32)(sy >> 2), seed) & 255);
-    if (region < 48) return -1;                       // open-ocean region
-    int chance = 130 + (region >> 1);                 // 130..255 out of 256
-    if ((int)(hash((u32)sx, (u32)sy, seed + 11u) & 255) >= chance) return -1;
+// Stamp material, not tiles: overlapping chunks then merge naturally, with
+// no foam stripes inside the landmass. Ponds (merge=0) can cut water holes.
+static void stamp(int p, int x, int y, int merge) {
+    for (int py = 0; py < PREFAB_H; py++) {
+        for (int px = 0; px < PREFAB_W; px++) {
+            int cy = wrap_cell(y + py), cx = wrap_cell(x + px);
+            u8 m = WORLD_PREFAB_MAT[p][py * PREFAB_W + px];
+            if (merge && mat[cy * LCELLS + cx] != MAT_WATER && m == MAT_WATER)
+                continue;                       // keep existing land
+            mat[cy * LCELLS + cx] = m;
+        }
+    }
+}
 
-    // mostly local choice, lightly biased by region so types do not band
-    int t = (int)(((hash((u32)sx, (u32)sy, seed + 23u) & 255) * 3
-                 + (hash((u32)(sx >> 2), (u32)(sy >> 2), seed + 31u) & 255)) / 4);
-    if (t < 60)  return P_GRASS_ISLAND;
-    if (t < 100) return P_GRASS_ISLAND_M;
-    if (t < 130) return P_FOREST_ISLAND;
-    if (t < 155) return P_FOREST_ISLAND_M;
-    if (t < 180) return P_GRASS_POND;
-    if (t < 210) return P_SAND_ISLAND;
-    if (t < 230) return P_SAND_ISLAND_M;
-    return P_SAND_POND;
+// Random-walk cluster: one call is an islet, a medium island or a continent.
+static void cluster(int cx, int cy, int n, int sand) {
+    int x = cx, y = cy;
+    for (int k = 0; k < n; k++) {
+        int p;
+        if (sand)
+            p = (rndn(4) == 0) ? grass_pf[rndn(4)] : sand_pf[rndn(2)];
+        else
+            p = (rndn(6) == 0) ? sand_pf[rndn(2)] : grass_pf[rndn(4)];
+        stamp(p, x, y, 1);
+        if ((k & 3) == 3) {
+            x = cx; y = cy;             // prevent long thin snakes
+        } else {
+            x = wrap_cell(x + rndn(5) - 2);
+            y = wrap_cell(y + rndn(5) - 2);
+        }
+    }
+}
+
+// water-neighbour mask: N=1, E=2, S=4, W=8
+static int water_mask(int x, int y) {
+    int mask = 0;
+    if (mat[wrap_cell(y - 1) * LCELLS + x] == MAT_WATER) mask |= 1;
+    if (mat[y * LCELLS + wrap_cell(x + 1)] == MAT_WATER) mask |= 2;
+    if (mat[wrap_cell(y + 1) * LCELLS + x] == MAT_WATER) mask |= 4;
+    if (mat[y * LCELLS + wrap_cell(x - 1)] == MAT_WATER) mask |= 8;
+    return mask;
+}
+
+static u8 coast_tile(int m, int mask) {
+    u8 t = WORLD_EDGE_TILES[m][mask];
+    if (t) return t;
+    // exotic peninsulas: degrade to a available single-side edge
+    for (int b = 0; b < 4; b++)
+        if ((mask & (1 << b)) && (t = WORLD_EDGE_TILES[m][1 << b]) != 0)
+            return t;
+    return WORLD_EDGE_TILES[m][0];   // interior flat
 }
 
 void world_init(u32 seed) {
     for (int i = 0; i < WORLD_TPAL_N; i++) BG_PAL[i] = WORLD_TPAL[i];
     for (int i = 0; i < WORLD_TSET_NTILES * 32; i++) VRAM[i] = WORLD_TSET[i];  // charblock 0
 
-    // deep water with rare speckles; prefabs overwrite cells as they are stamped
-    for (int y = 0; y < LCELLS; y++)
-        for (int x = 0; x < LCELLS; x++)
-            field[y * LCELLS + x] =
-                (hash((u32)x, (u32)y, seed + 3u) & 7) ? T_WATER_0 : T_WATER_1;
+    rng_state = seed * 2654435761u + 0x9e3779b9u;
+    for (int i = 0; i < LCELLS * LCELLS; i++) mat[i] = MAT_WATER;
 
-    for (int sy = 0; sy < SLOTS; sy++) {
-        for (int sx = 0; sx < SLOTS; sx++) {
-            int p = prefab_for(sx, sy, seed);
-            if (p < 0) continue;
-            int ox = sx * SLOT, oy = sy * SLOT;
-            for (int py = 0; py < PREFAB_H; py++) {
-                for (int px = 0; px < PREFAB_W; px++) {
-                    int ty = wrap_cell(oy + py), tx = wrap_cell(ox + px);
-                    field[ty * LCELLS + tx] = WORLD_PREFABS[p][py * PREFAB_W + px];
-                }
+    // guaranteed forested spawn area
+    stamp(P_FOREST_ISLAND, 31, 31, 1);
+    stamp(P_GRASS_ISLAND_M, 29, 31, 1);
+    stamp(P_GRASS_ISLAND, 33, 31, 1);
+
+    // continents (large mixed clusters), medium islands, small islets
+    for (int c = 0; c < 6; c++)
+        cluster(rndn(LCELLS), rndn(LCELLS), 12 + rndn(13), rndn(3) == 0);
+    for (int i = 0; i < 30; i++)
+        cluster(rndn(LCELLS), rndn(LCELLS), 3 + rndn(4), rndn(3) == 0);
+    for (int i = 0; i < 45; i++) {
+        int p = rndn(3) == 0 ? sand_pf[rndn(2)] : grass_pf[rndn(4)];
+        stamp(p, rndn(LCELLS), rndn(LCELLS), 1);
+    }
+    // lakes/ponds cut into land (or become tiny islets out at sea)
+    for (int i = 0; i < 12; i++)
+        stamp(rndn(2) ? P_GRASS_POND : P_SAND_POND,
+              rndn(LCELLS), rndn(LCELLS), 0);
+
+    // resolve materials to tiles: coasts from the prefab-derived edge table,
+    // water cells lightened next to land
+    for (int y = 0; y < LCELLS; y++) {
+        for (int x = 0; x < LCELLS; x++) {
+            int i = y * LCELLS + x;
+            int m = mat[i];
+            if (m == MAT_WATER) {
+                field[i] = water_mask(x, y)
+                    ? ((rnd() & 1) ? T_SHALLOW_WATER_0 : T_SHALLOW_WATER_1)
+                    : ((rnd() & 1) ? T_WATER_0 : T_WATER_1);
+            } else {
+                field[i] = coast_tile(m, water_mask(x, y));
+                if (m == MAT_FOREST && field[i] == T_TREE_0 && (rnd() % 3))
+                    field[i] = T_GRASS_FLAT;   // scattered trees, not solid blocks
             }
         }
     }

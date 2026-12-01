@@ -1,7 +1,7 @@
-// Shooter layer on the flight demo: bullets, enemies, score, lives.
+// Shooter layer on the flight demo: bullets, enemies, score, health.
 // Positions are 8.8 fixed point in the wrapping 1024x1024 world.
 // Sprites: 0 jet (affine, owned by main.c), 1..12 player bullets (8x8),
-// 13..20 enemies (16x16), 21..26 score digits, 27..29 life pips,
+// 13..20 enemies (16x16), 21..25 score digits, 26..29 health readout,
 // 30..45 enemy bullets (8x8, same tile, red palette bank 1),
 // 46..60 altitude bar track, 61 altitude marker,
 // 62..69 enemy shadows (16x16, dark palette bank 2).
@@ -25,12 +25,12 @@
 #define BULLET_TILE 16
 #define ENEMY_TILE 17          // 16x16 block: tiles 17..20
 #define DIGIT_TILE 21         // digit d lives in tile 21+d
-#define PIP_TILE 31
+#define PCT_TILE 31           // '%' glyph for the health readout
 
 #define BULLET_SPR 1
 #define ENEMY_SPR 13
-#define SCORE_SPR 21
-#define PIP_SPR 27
+#define SCORE_SPR 21       // 5-digit score, top-left
+#define HEALTH_SPR 26      // 3 digits + '%' top-right
 #define EBULLET_SPR 30
 #define BAR_SPR 46       // 15 track segments, fixed left edge
 #define MARK_SPR 61      // altitude marker, slides along the bar
@@ -46,20 +46,20 @@
 #define FIRE_COOL 12
 #define ENEMY_SPEED 800      // base subpixels/frame: faster than the jet, so the
                              // pack keeps up and hangs on your tail (dodge by turning)
-#define REAIM_EVERY 40       // frames between homing corrections (staggered)
+#define ORBIT_R (80 * 256)   // enemies circle you at this distance, in view
+#define ORBIT_RATE 200        // angle steps/frame: full circle in ~5.5 s
 #define SPAWN_EVERY 80       // frames
 #define SPAWN_CAP 3          // max live enemies
 #define SPAWN_DIST (220 * 256)
-#define TRAIL_DIST (120 * 256)   // enemies hold this far behind the jet, not on top of it
 #define EBULLET_SPEED 900    // straight shots: faster than the jet, so trailing
                              // fire can catch you; dodge with height or turns
 #define EBULLET_LIFE 170
 #define KILL_SCORE 100
 
 static struct { s32 x, y, vx, vy; int life, active, alt; } bullets[MAX_BULLETS];
-static struct { s32 x, y, vx, vy; int active, spd, cool, alt; } enemies[MAX_ENEMIES];
+static struct { s32 x, y, vx, vy; int active, spd, cool, alt, orb; } enemies[MAX_ENEMIES];
 static struct { s32 x, y, vx, vy; int life, active, alt; } ebullets[MAX_EBULLETS];
-static int score, lives, over, invuln, cool, frame;
+static int score, health, over, invuln, cool, frame;
 static u32 rng = 0x12345678;
 static s32 cam_ox, cam_oy, cam_c, cam_s;   // frozen camera transform for drawing
 static int cam_alt, cam_zf;                // frozen altitude + zoom (8.8, 256 = 1x)
@@ -79,7 +79,7 @@ static s32 wrap_delta(s32 d) {
     return d;
 }
 
-// 5-wide digit glyphs, 7 rows; block pip reuses the same 5-wide path
+// 5-wide digit glyphs, 7 rows; slot 10 is '%' for the health readout
 static const u8 FONT[11][8] = {
     {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00}, // 0
     {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E, 0x00}, // 1
@@ -91,7 +91,7 @@ static const u8 FONT[11][8] = {
     {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08, 0x00}, // 7
     {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E, 0x00}, // 8
     {0x0E, 0x11, 0x11, 0x1F, 0x01, 0x02, 0x0C, 0x00}, // 9
-    {0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x00}, // life pip
+    {0x19, 0x1A, 0x04, 0x04, 0x08, 0x13, 0x13, 0x00}, // %
 };
 
 static void tile_plot(int tile, int x, int y, int col) {
@@ -152,7 +152,7 @@ static void clear_field(void) {
     for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = 0;
     for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].active = 0;
     score = 0;
-    lives = 3;
+    health = 100;
     over = 0;
     invuln = 0;
     cool = 0;
@@ -230,6 +230,7 @@ static void spawn(s32 px, s32 py) {
         enemies[i].spd = ENEMY_SPEED + (s32)(r % 100);
         enemies[i].cool = 60 + (s32)(r % 60);
         enemies[i].alt = 0;   // climbs up to engage you
+        enemies[i].orb = (int)(r & 0xFFFF);
         aim_at(i, px, py);
         enemies[i].active = 1;
         return;
@@ -257,10 +258,7 @@ static void enemy_fire(int i, s32 px, s32 py) {
 }
 
 static void step_things(s32 px, s32 py, s32 yaw, int palt) {
-    // trail point behind the jet: enemies chase that, not the jet itself
-    s32 s = isin(yaw), c = icos(yaw);
-    s32 tx = (px - ((s * TRAIL_DIST) >> 8)) & WRAPMASK;
-    s32 ty = (py + ((c * TRAIL_DIST) >> 8)) & WRAPMASK;
+    (void)yaw;
     for (int i = 0; i < MAX_BULLETS; i++) {
         if (!bullets[i].active) continue;
         bullets[i].x = (bullets[i].x + bullets[i].vx) & WRAPMASK;
@@ -275,7 +273,12 @@ static void step_things(s32 px, s32 py, s32 yaw, int palt) {
     }
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (!enemies[i].active) continue;
-        if (((frame + i * 7) % REAIM_EVERY) == 0) aim_at(i, tx, ty);
+        // circle the jet: orbit point swings around you so drones stay
+        // visible, crossing in front regularly instead of hiding behind
+        enemies[i].orb += (i & 1) ? -ORBIT_RATE : ORBIT_RATE;
+        s32 ox = (px + ((isin(enemies[i].orb) * ORBIT_R) >> 8)) & WRAPMASK;
+        s32 oy = (py - ((icos(enemies[i].orb) * ORBIT_R) >> 8)) & WRAPMASK;
+        aim_at(i, ox, oy);
         if (enemies[i].alt < palt) {   // match your height to follow you
             enemies[i].alt += 4;
             if (enemies[i].alt > palt) enemies[i].alt = palt;
@@ -328,8 +331,9 @@ static void collide(s32 px, s32 py) {
         if (dx * dx + dy * dy < 14 * 14) {
             for (int k = 0; k < MAX_EBULLETS; k++) ebullets[k].active = 0;
             invuln = 120;
-            if (--lives <= 0) {
-                lives = 0;
+            health -= 10;
+            if (health <= 0) {
+                health = 0;
                 over = 1;
             }
             return;
@@ -431,8 +435,8 @@ void game_draw(void) {
         spr(SHADOW_SPR + i, ex - 8, ey - 8, SHADOW_TILE, 1 << 14, 2);
         spr(ENEMY_SPR + i, ex - 8, ey - 8 - dy, ENEMY_TILE, 1 << 14, 0);
     }
-    int v = score;   // 6-digit score, top-left
-    for (int i = 5; i >= 0; i--) {
+    int v = score;   // 5-digit score, top-left
+    for (int i = 4; i >= 0; i--) {
         int d = v % 10;
         v /= 10;
         int n = SCORE_SPR + i;
@@ -440,16 +444,19 @@ void game_draw(void) {
         OAM[n * 4 + 1] = (u16)(4 + i * 9);
         OAM[n * 4 + 2] = (u16)(DIGIT_TILE + d);
     }
-    for (int i = 0; i < 3; i++) {   // life pips, top-right
-        int n = PIP_SPR + i;
-        if (i < lives) {
-            OAM[n * 4] = 4;
-            OAM[n * 4 + 1] = (u16)(228 - i * 9);
-            OAM[n * 4 + 2] = PIP_TILE;
-        } else {
-            OAM[n * 4] = 0x0200;
-        }
+    int h = health;   // health percent readout, top-right: NNN%
+    for (int i = 2; i >= 0; i--) {
+        int d = h % 10;
+        h /= 10;
+        int n = HEALTH_SPR + i;
+        OAM[n * 4] = 4;
+        OAM[n * 4 + 1] = (u16)(200 + i * 9);
+        OAM[n * 4 + 2] = (u16)(DIGIT_TILE + d);
     }
+    int pn = HEALTH_SPR + 3;
+    OAM[pn * 4] = 4;
+    OAM[pn * 4 + 1] = 227;
+    OAM[pn * 4 + 2] = PCT_TILE;
     int my = 140 - ((cam_alt * 112) >> 8);   // altitude marker slides the bar
     OAM[MARK_SPR * 4] = (u16)(my & 0xFF);
     OAM[MARK_SPR * 4 + 1] = 3;

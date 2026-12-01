@@ -8,6 +8,12 @@
 #include "sin_lut.h"
 #include "world.h"
 
+#if __has_include("jet_sprite.h")
+#include "jet_sprite.h"
+#include "game_sprites.h"
+#define HAVE_GAME_ART 1   // converter output present: shared palette + tiles
+#endif
+
 #define MAX_BULLETS 12
 #define MAX_ENEMIES 8
 #define WRAPMASK ((WORLD_PX << 8) - 1)
@@ -73,6 +79,7 @@ static void tile_plot(int tile, int x, int y, int col) {
     OBJ_VRAM[at] = (u16)((OBJ_VRAM[at] & ~(15 << sh)) | (col << sh));
 }
 
+#ifndef HAVE_GAME_ART
 // placeholder drone: red ring, dark fill, orange core, 16x16
 static int enemy_colour(int x, int y) {
     int dx = 2 * x - 15, dy = 2 * y - 15;
@@ -82,8 +89,12 @@ static int enemy_colour(int x, int y) {
     if (q > 50) return 7;
     return 8;
 }
+#endif
 
 static void build_tiles(void) {
+#ifdef HAVE_GAME_ART
+    for (int i = 0; i < 256; i++) OBJ_VRAM[16 * 16 + i] = GAME_SPR_TILES[i];
+#else
     for (int i = 0; i < 16 * 16; i++) OBJ_VRAM[16 * 16 + i] = 0;  // tiles 16..31
     for (int y = 2; y < 6; y++)                                  // bullet: 4x4 hot core
         for (int x = 2; x < 6; x++)
@@ -95,7 +106,8 @@ static void build_tiles(void) {
             int t = ENEMY_TILE + (y >> 3) * 2 + (x >> 3);
             tile_plot(t, x & 7, y & 7, c);
         }
-    for (int g = 0; g < 11; g++)                                // font + pip
+#endif
+    for (int g = 0; g < 11; g++)                                // font + pip (always ours)
         for (int y = 0; y < 7; y++)
             for (int x = 0; x < 5; x++)
                 if ((FONT[g][y] >> (4 - x)) & 1)
@@ -113,11 +125,16 @@ static void clear_field(void) {
 }
 
 void game_init(void) {
+#ifndef HAVE_GAME_ART
     OBJ_PAL[5] = RGB15(31, 28, 8);    // bullet: hot yellow
     OBJ_PAL[6] = RGB15(30, 4, 4);     // enemy red / life pips
     OBJ_PAL[7] = RGB15(13, 2, 2);     // enemy dark fill
     OBJ_PAL[8] = RGB15(30, 15, 4);    // enemy orange core
     OBJ_PAL[15] = RGB15(31, 31, 31);  // HUD digits: white
+#else
+    // shared palette already loaded by sprite_init() from JET_SPR_PAL;
+    // slots 5 (bullet), 6/7/8 (enemy), 15 (digits) are pinned by the converter
+#endif
     build_tiles();
     frame = 0;
     rng = 0x12345678;

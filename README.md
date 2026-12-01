@@ -56,21 +56,28 @@ docker run --rm -v "$PWD":/work -w /work devkitpro/devkitarm make
 - `source/world.c` — terrain generation into VRAM
 - `source/sysbase.c` — defines `fake_heap_end` for `gba_crt0.s` (no libgba linked)
 - `include/` — `gba.h` registers, `world.h`, `sin_lut.h`
+- `assets/kenney/` — ship/tile PNGs + `License.txt` (CC0, see Art below)
 - `tools/gen_sin.py` — generates the sine table
+- `tools/kenney2gba.py` — converts Kenney art to `include/jet_sprite.h`,
+  `source/jet_sprite.c`, `include/game_sprites.h`, `source/game_sprites.c`
+  (shared 15-colour OBJ palette; run from repo root after changing art)
 - `flake.nix` — toolchain: `gcc-arm-embedded`, custom `gbafix` (gba-tools 1.2.0),
   `gba-toolchain` (devkitarm-crtls specs + linker script + crt0), `mgba`/`sameboy`
 
+## Art
+
+Ships, bullets: [Kenney Pixel Shmup](https://kenney.nl/assets/pixel-shmup)
+(CC0 — free to use, no permission needed; `assets/kenney/License.txt`).
+Player = blue jet, enemies = red jets, bullets = yellow bolts, all sharing
+one 15-colour sprite palette built by `tools/kenney2gba.py`. Terrain,
+digits and life pips are still procedural placeholders.
+
 ## Missing data (not in this repo)
 
-The ROM auto-uses exported web-scene art when present (`HAVE_JET_ART` /
-`HAVE_WORLD_DATA`, via `__has_include`) and falls back to the placeholder
-jet/noise terrain otherwise. No web repo or scene sources are available, so
-these files cannot be regenerated here — this is the contract a future
-export must satisfy:
-
-- `include/jet_sprite.h` — `JET_SPR_PAL[16]`, `JET_SPR_TILES[256]`
-  (32x32, 4 bpp, nose up, pivot at sprite centre)
-- `source/jet_sprite.c` — the two arrays above
+Sprite art is resolved via `tools/kenney2gba.py`. What the ROM still
+auto-uses when present (`HAVE_WORLD_DATA`, via `__has_include`) is the
+web-scene terrain, which cannot be regenerated here — the contract a
+future export must satisfy:
 - `include/world_data.h` — `WORLD_SCALE 2`, `WORLD_NTILES`,
   `WORLD_SPAWN_X/Y` (GBA px), `WORLD_PAL[64]`,
   `WORLD_TILES_DATA[]` (8 bpp tiles, 32 halfwords each),

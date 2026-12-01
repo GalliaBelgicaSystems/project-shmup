@@ -142,6 +142,7 @@
             pkgs.gnumake
             pkgs.git
             pkgs.python3
+            pkgs.python3Packages.pillow
           ];
 
           shellHook = ''

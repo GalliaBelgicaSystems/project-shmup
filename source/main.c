@@ -2,7 +2,8 @@
 //   terrain = Mode 2 affine background (hardware rotates/scrolls it)
 //   jet     = affine sprite (hardware rotates it)
 // Maths is 8.8 fixed point; angles are 16-bit (65536 = one turn), yaw grows clockwise.
-// Controls: left/right turn, A thrusters, B fire, START restarts after game over.
+// Controls: left/right turn, A thrusters, B fire.
+// Double-tap left/right: instant 180 flip to get back behind your tail.
 #include "gba.h"
 #include "game.h"
 #include "sin_lut.h"
@@ -71,10 +72,29 @@ static void sprite_init(void) {
 static s32 px, py;          // jet position in the 1024 px world, 8.8
 static s32 yaw, camYaw;     // unbounded; only the low 16 bits matter for sin/cos
 static s32 yawRate, boost;  // boost 0..256
+static u16 prevK;           // previous frame keys, for double-tap edges
+static int tapDir, tapFrame, uiFrame;   // snap-turn double-tap state
 
 static void update(void) {
     u16 k = (u16)(~REG_KEYINPUT & 0x3FF);
     int turn = ((k & KEY_RIGHT) ? 1 : 0) - ((k & KEY_LEFT) ? 1 : 0);
+    uiFrame++;
+
+    // double-tap left/right: instant 180 to get back behind your tail
+    int rEdge = (k & KEY_RIGHT) && !(prevK & KEY_RIGHT);
+    int lEdge = (k & KEY_LEFT) && !(prevK & KEY_LEFT);
+    prevK = k;
+    if (rEdge || lEdge) {
+        int dir = rEdge ? 1 : -1;
+        if (dir == tapDir && uiFrame - tapFrame < 20) {
+            yaw += dir * 32768;
+            camYaw += dir * 32768;
+            tapDir = 0;
+        } else {
+            tapDir = dir;
+            tapFrame = uiFrame;
+        }
+    }
 
     yawRate += (turn * MAX_RATE - yawRate) / 24;
     yaw += yawRate;

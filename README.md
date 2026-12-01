@@ -9,13 +9,16 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 
 ## Controls
 
-- Left / Right: turn
+- Left / Right: turn (hold)
+- Double-tap Left / Right: instant 180 flip to get back behind your tail
 - A: thrusters (up to ~1.8x speed)
 - B: fire (hold for autofire)
 - START: restart after game over
 
-Shoot the red drones (+100 each). A hit costs a life and clears the
-screen; 3 hits ends the game. Score is top-left, remaining lives top-right.
+Up to 3 red drones chase you, hanging back behind your tail and firing
+straight red bolts (faster than cruise, slower than full thrusters, so
+dodge sideways or outrun them). Touching a drone is harmless — only bolts
+hurt. +100 per kill, 3 lives, score top-left, lives top-right.
 
 ## Build
 

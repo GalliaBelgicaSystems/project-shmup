@@ -1,7 +1,8 @@
 // Shooter layer on the flight demo: bullets, enemies, score, lives.
 // Positions are 8.8 fixed point in the wrapping 1024x1024 world.
-// Sprites: 0 jet (affine, owned by main.c), 1..12 bullets (8x8),
-// 13..20 enemies (16x16), 21..26 score digits, 27..29 life pips.
+// Sprites: 0 jet (affine, owned by main.c), 1..12 player bullets (8x8),
+// 13..20 enemies (16x16), 21..26 score digits, 27..29 life pips,
+// 30..45 enemy bullets (8x8, same tile, red palette bank 1).
 // Tiles 16..31 and OBJ palette slots 5..8,15 are ours; jet art keeps 0..15
 // and slots 0..4 (a future exported jet should leave our slots alone).
 #include "game.h"
@@ -16,6 +17,7 @@
 
 #define MAX_BULLETS 12
 #define MAX_ENEMIES 8
+#define MAX_EBULLETS 16
 #define WRAPMASK ((WORLD_PX << 8) - 1)
 
 #define BULLET_TILE 16
@@ -27,6 +29,7 @@
 #define ENEMY_SPR 13
 #define SCORE_SPR 21
 #define PIP_SPR 27
+#define EBULLET_SPR 30
 
 #define BULLET_SPEED 1100    // subpixels/frame (~4.3 px)
 #define BULLET_LIFE 75
@@ -34,11 +37,16 @@
 #define ENEMY_SPEED 500      // base subpixels/frame (~2 px): outruns cruise, not boost
 #define REAIM_EVERY 40       // frames between homing corrections (staggered)
 #define SPAWN_EVERY 80       // frames
+#define SPAWN_CAP 3          // max live enemies
 #define SPAWN_DIST (220 * 256)
+#define TRAIL_DIST (120 * 256)   // enemies hold this far behind the jet, not on top of it
+#define EBULLET_SPEED 650    // straight shots: outrun cruise, not thrusters
+#define EBULLET_LIFE 150
 #define KILL_SCORE 100
 
 static struct { s32 x, y, vx, vy; int life, active; } bullets[MAX_BULLETS];
-static struct { s32 x, y, vx, vy; int active, spd; } enemies[MAX_ENEMIES];
+static struct { s32 x, y, vx, vy; int active, spd, cool; } enemies[MAX_ENEMIES];
+static struct { s32 x, y, vx, vy; int life, active; } ebullets[MAX_EBULLETS];
 static int score, lives, over, invuln, cool, frame;
 static u32 rng = 0x12345678;
 static s32 cam_ox, cam_oy, cam_c, cam_s;   // frozen camera transform for drawing
@@ -117,6 +125,7 @@ static void build_tiles(void) {
 static void clear_field(void) {
     for (int i = 0; i < MAX_BULLETS; i++) bullets[i].active = 0;
     for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = 0;
+    for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].active = 0;
     score = 0;
     lives = 3;
     over = 0;
@@ -136,6 +145,10 @@ void game_init(void) {
     // slots 5 (bullet), 6/7/8 (enemy), 15 (digits) are pinned by the converter
 #endif
     build_tiles();
+    // OBJ palette bank 1 mirrors bank 0, except slot 5 is enemy-bullet red:
+    // same bolt tile, red tint, selectable per sprite via attr2 bits 12..15.
+    for (int i = 0; i < 16; i++) OBJ_PAL[16 + i] = OBJ_PAL[i];
+    OBJ_PAL[16 + 5] = RGB15(30, 6, 6);
     frame = 0;
     rng = 0x12345678;
     clear_field();
@@ -157,10 +170,10 @@ static void fire(s32 px, s32 py, s32 yaw) {
     }
 }
 
-// aim enemy i at the player (shortest way round the wrapping world)
-static void aim_at(int i, s32 px, s32 py) {
-    s32 dx = wrap_delta(px - enemies[i].x);
-    s32 dy = wrap_delta(py - enemies[i].y);
+// aim enemy i at a world point (shortest way round the wrapping world)
+static void aim_at(int i, s32 tx, s32 ty) {
+    s32 dx = wrap_delta(tx - enemies[i].x);
+    s32 dy = wrap_delta(ty - enemies[i].y);
     s32 ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
     s32 m = ax > ay ? ax : ay;
     if (m < 256) m = 256;
@@ -172,7 +185,7 @@ static void spawn(s32 px, s32 py) {
     if ((frame % SPAWN_EVERY) != 0) return;
     int n = 0;
     for (int i = 0; i < MAX_ENEMIES; i++) n += enemies[i].active;
-    if (n >= 6) return;
+    if (n >= SPAWN_CAP) return;
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (enemies[i].active) continue;
         u32 r = next_rand();
@@ -181,27 +194,64 @@ static void spawn(s32 px, s32 py) {
         enemies[i].x = (px + ((s * SPAWN_DIST) >> 8)) & WRAPMASK;
         enemies[i].y = (py - ((c * SPAWN_DIST) >> 8)) & WRAPMASK;
         enemies[i].spd = ENEMY_SPEED + (s32)(r % 100);
+        enemies[i].cool = 60 + (s32)(r % 60);
         aim_at(i, px, py);
         enemies[i].active = 1;
         return;
     }
 }
 
-static void step_things(s32 px, s32 py) {
+// straight shot at the player's current position (no homing)
+static void enemy_fire(int i, s32 px, s32 py) {
+    for (int b = 0; b < MAX_EBULLETS; b++) {
+        if (ebullets[b].active) continue;
+        s32 dx = wrap_delta(px - enemies[i].x);
+        s32 dy = wrap_delta(py - enemies[i].y);
+        s32 ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+        s32 m = ax > ay ? ax : ay;
+        if (m < 256) return;   // on top of the player: hold fire, don't kamikaze
+        ebullets[b].x = enemies[i].x;
+        ebullets[b].y = enemies[i].y;
+        ebullets[b].vx = dx * EBULLET_SPEED / m;
+        ebullets[b].vy = dy * EBULLET_SPEED / m;
+        ebullets[b].life = EBULLET_LIFE;
+        ebullets[b].active = 1;
+        return;
+    }
+}
+
+static void step_things(s32 px, s32 py, s32 yaw) {
+    // trail point behind the jet: enemies chase that, not the jet itself
+    s32 s = isin(yaw), c = icos(yaw);
+    s32 tx = (px - ((s * TRAIL_DIST) >> 8)) & WRAPMASK;
+    s32 ty = (py + ((c * TRAIL_DIST) >> 8)) & WRAPMASK;
     for (int i = 0; i < MAX_BULLETS; i++) {
         if (!bullets[i].active) continue;
         bullets[i].x = (bullets[i].x + bullets[i].vx) & WRAPMASK;
         bullets[i].y = (bullets[i].y + bullets[i].vy) & WRAPMASK;
         if (--bullets[i].life <= 0) bullets[i].active = 0;
     }
+    for (int i = 0; i < MAX_EBULLETS; i++) {
+        if (!ebullets[i].active) continue;
+        ebullets[i].x = (ebullets[i].x + ebullets[i].vx) & WRAPMASK;
+        ebullets[i].y = (ebullets[i].y + ebullets[i].vy) & WRAPMASK;
+        if (--ebullets[i].life <= 0) ebullets[i].active = 0;
+    }
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (!enemies[i].active) continue;
-        if (((frame + i * 7) % REAIM_EVERY) == 0) aim_at(i, px, py);  // pursuit
+        if (((frame + i * 7) % REAIM_EVERY) == 0) aim_at(i, tx, ty);
         enemies[i].x = (enemies[i].x + enemies[i].vx) & WRAPMASK;
         enemies[i].y = (enemies[i].y + enemies[i].vy) & WRAPMASK;
         s32 dx = wrap_delta(px - enemies[i].x) >> 8;
         s32 dy = wrap_delta(py - enemies[i].y) >> 8;
-        if (dx * dx + dy * dy > 420 * 420) enemies[i].active = 0;  // lost it
+        if (dx * dx + dy * dy > 420 * 420) {
+            enemies[i].active = 0;  // lost it
+            continue;
+        }
+        if (--enemies[i].cool <= 0) {
+            enemies[i].cool = 100 + (int)(next_rand() % 80);
+            enemy_fire(i, px, py);
+        }
     }
 }
 
@@ -221,12 +271,13 @@ static void collide(s32 px, s32 py) {
         }
     }
     if (invuln) return;
-    for (int e = 0; e < MAX_ENEMIES; e++) {
-        if (!enemies[e].active) continue;
-        s32 dx = wrap_delta(px - enemies[e].x) >> 8;
-        s32 dy = wrap_delta(py - enemies[e].y) >> 8;
-        if (dx * dx + dy * dy < 24 * 24) {
-            for (int k = 0; k < MAX_ENEMIES; k++) enemies[k].active = 0;
+    // enemies no longer kamikaze: only their straight shots can hurt the jet
+    for (int b = 0; b < MAX_EBULLETS; b++) {
+        if (!ebullets[b].active) continue;
+        s32 dx = wrap_delta(px - ebullets[b].x) >> 8;
+        s32 dy = wrap_delta(py - ebullets[b].y) >> 8;
+        if (dx * dx + dy * dy < 14 * 14) {
+            for (int k = 0; k < MAX_EBULLETS; k++) ebullets[k].active = 0;
             invuln = 120;
             if (--lives <= 0) {
                 lives = 0;
@@ -263,7 +314,7 @@ int game_update(s32 px, s32 py, s32 yaw, s32 camYaw) {
     }
 #endif
     spawn(px, py);
-    step_things(px, py);
+    step_things(px, py, yaw);
     collide(px, py);
     if (invuln) invuln--;
     return 0;
@@ -279,14 +330,14 @@ static int w2sy(s32 wx, s32 wy) {
     return (int)(((-cam_s * dx >> 8) + (cam_c * dy >> 8)) >> 8);
 }
 
-static void spr(int n, int x, int y, int tile, int sizebit) {
+static void spr(int n, int x, int y, int tile, int sizebit, int palbank) {
     if (x < -24 || x > 240 + 24 || y < -24 || y > 160 + 24) {
         OAM[n * 4] = 0x0200;   // hide (GBA coords wrap, so clip explicitly)
         return;
     }
     OAM[n * 4] = (u16)(y & 0xFF);
     OAM[n * 4 + 1] = (u16)((x & 0x1FF) | sizebit);
-    OAM[n * 4 + 2] = (u16)tile;
+    OAM[n * 4 + 2] = (u16)(tile | (palbank << 12));
 }
 
 void game_draw(void) {
@@ -300,7 +351,15 @@ void game_draw(void) {
             continue;
         }
         spr(BULLET_SPR + i, w2sx(bullets[i].x, bullets[i].y) - 4,
-            w2sy(bullets[i].x, bullets[i].y) - 4, BULLET_TILE, 0);
+            w2sy(bullets[i].x, bullets[i].y) - 4, BULLET_TILE, 0, 0);
+    }
+    for (int i = 0; i < MAX_EBULLETS; i++) {   // enemy straight shots, red bank
+        if (!ebullets[i].active) {
+            OAM[(EBULLET_SPR + i) * 4] = 0x0200;
+            continue;
+        }
+        spr(EBULLET_SPR + i, w2sx(ebullets[i].x, ebullets[i].y) - 4,
+            w2sy(ebullets[i].x, ebullets[i].y) - 4, BULLET_TILE, 0, 1);
     }
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (!enemies[i].active) {
@@ -308,7 +367,7 @@ void game_draw(void) {
             continue;
         }
         spr(ENEMY_SPR + i, w2sx(enemies[i].x, enemies[i].y) - 8,
-            w2sy(enemies[i].x, enemies[i].y) - 8, ENEMY_TILE, 1 << 14);
+            w2sy(enemies[i].x, enemies[i].y) - 8, ENEMY_TILE, 1 << 14, 0);
     }
     int v = score;   // 6-digit score, top-left
     for (int i = 5; i >= 0; i--) {

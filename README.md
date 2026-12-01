@@ -11,6 +11,11 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 
 - Left / Right: turn
 - A: thrusters (up to ~1.8x speed)
+- B: fire (hold for autofire)
+- START: restart after game over
+
+Shoot the red drones (+100 each). A hit costs a life and clears the
+screen; 3 hits ends the game. Score is top-left, remaining lives top-right.
 
 ## Build
 
@@ -31,6 +36,12 @@ make clean  # rm -rf build
 python3 tools/gen_sin.py  # regenerate include/sin_lut.h
 ```
 
+Headless test hook (autofire without input, for screenshots/CI):
+
+```sh
+make CFLAGS="-mthumb -mthumb-interwork -O2 -Wall -Wextra -std=gnu11 -Iinclude -ffunction-sections -fdata-sections -DAUTOFIRE"
+```
+
 Docker/devkitARM also works:
 
 ```sh
@@ -40,6 +51,8 @@ docker run --rm -v "$PWD":/work -w /work devkitpro/devkitarm make
 ## Layout
 
 - `source/main.c` — game loop, jet sprite, camera
+- `source/game.c` — shooter layer: bullets, homing enemies, collisions,
+  score/lives HUD, game over/restart (`include/game.h`)
 - `source/world.c` — terrain generation into VRAM
 - `source/sysbase.c` — defines `fake_heap_end` for `gba_crt0.s` (no libgba linked)
 - `include/` — `gba.h` registers, `world.h`, `sin_lut.h`

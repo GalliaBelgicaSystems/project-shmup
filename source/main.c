@@ -2,8 +2,9 @@
 //   terrain = Mode 2 affine background (hardware rotates/scrolls it)
 //   jet     = affine sprite (hardware rotates it)
 // Maths is 8.8 fixed point; angles are 16-bit (65536 = one turn), yaw grows clockwise.
-// Controls: left/right turn, A thrusters.
+// Controls: left/right turn, A thrusters, B fire, START restarts after game over.
 #include "gba.h"
+#include "game.h"
 #include "sin_lut.h"
 #include "world.h"
 
@@ -17,9 +18,6 @@
 #define MAX_RATE   217    // agility 1.25 rad/s, in angle units per frame
 #define CAM_NUM    3      // cameraFollow 0.6 = 3/5
 #define CAM_DEN    5
-
-#define JX 120            // where the jet sits on screen
-#define JY 108
 
 static inline s32 isin(s32 a) { return SIN_LUT[((u32)a >> 8) & 255]; }
 static inline s32 icos(s32 a) { return SIN_LUT[(((u32)a >> 8) + 64) & 255]; }
@@ -120,6 +118,7 @@ int main(void) {
     REG_DISPCNT = DCNT_BLANK;           // screen off while loading
     world_init(7);
     sprite_init();
+    game_init();
     REG_BG2CNT = BG2_AFFINE_1024;
 #ifdef WORLD_SPAWN_X
     px = WORLD_SPAWN_X << 8;
@@ -130,8 +129,18 @@ int main(void) {
     REG_DISPCNT = DCNT_MODE2 | DCNT_BG2 | DCNT_OBJ | DCNT_OBJ_1D;
 
     for (;;) {
-        update();
+        if (!game_is_over()) update();
+        if (game_update(px, py, yaw, camYaw)) {   // START on game over
+#ifdef WORLD_SPAWN_X
+            px = WORLD_SPAWN_X << 8;
+            py = WORLD_SPAWN_Y << 8;
+#else
+            px = py = (WORLD_PX / 2) << 8;
+#endif
+            yaw = camYaw = yawRate = boost = 0;
+        }
         vsync();
         apply();
+        game_draw();
     }
 }

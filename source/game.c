@@ -1,0 +1,315 @@
+// Shooter layer on the flight demo: bullets, enemies, score, lives.
+// Positions are 8.8 fixed point in the wrapping 1024x1024 world.
+// Sprites: 0 jet (affine, owned by main.c), 1..12 bullets (8x8),
+// 13..20 enemies (16x16), 21..26 score digits, 27..29 life pips.
+// Tiles 16..31 and OBJ palette slots 5..8,15 are ours; jet art keeps 0..15
+// and slots 0..4 (a future exported jet should leave our slots alone).
+#include "game.h"
+#include "sin_lut.h"
+#include "world.h"
+
+#define MAX_BULLETS 12
+#define MAX_ENEMIES 8
+#define WRAPMASK ((WORLD_PX << 8) - 1)
+
+#define BULLET_TILE 16
+#define ENEMY_TILE 17          // 16x16 block: tiles 17..20
+#define DIGIT_TILE 21         // digit d lives in tile 21+d
+#define PIP_TILE 31
+
+#define BULLET_SPR 1
+#define ENEMY_SPR 13
+#define SCORE_SPR 21
+#define PIP_SPR 27
+
+#define BULLET_SPEED 1100    // subpixels/frame (~4.3 px)
+#define BULLET_LIFE 75
+#define FIRE_COOL 12
+#define ENEMY_SPEED 500      // base subpixels/frame (~2 px): outruns cruise, not boost
+#define REAIM_EVERY 40       // frames between homing corrections (staggered)
+#define SPAWN_EVERY 80       // frames
+#define SPAWN_DIST (220 * 256)
+#define KILL_SCORE 100
+
+static struct { s32 x, y, vx, vy; int life, active; } bullets[MAX_BULLETS];
+static struct { s32 x, y, vx, vy; int active, spd; } enemies[MAX_ENEMIES];
+static int score, lives, over, invuln, cool, frame;
+static u32 rng = 0x12345678;
+static s32 cam_ox, cam_oy, cam_c, cam_s;   // frozen camera transform for drawing
+
+static u32 next_rand(void) {
+    rng = rng * 1664525u + 1013904223u;
+    return rng >> 16;
+}
+
+static inline s32 isin(s32 a) { return SIN_LUT[((u32)a >> 8) & 255]; }
+static inline s32 icos(s32 a) { return SIN_LUT[(((u32)a >> 8) + 64) & 255]; }
+
+// wrap a signed world delta into [-131072, 131072) subpixels
+static s32 wrap_delta(s32 d) {
+    if (d > 131072) d -= 262144;
+    else if (d < -131072) d += 262144;
+    return d;
+}
+
+// 5-wide digit glyphs, 7 rows; block pip reuses the same 5-wide path
+static const u8 FONT[11][8] = {
+    {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00}, // 0
+    {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E, 0x00}, // 1
+    {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F, 0x00}, // 2
+    {0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E, 0x00}, // 3
+    {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02, 0x00}, // 4
+    {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E, 0x00}, // 5
+    {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E, 0x00}, // 6
+    {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08, 0x00}, // 7
+    {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E, 0x00}, // 8
+    {0x0E, 0x11, 0x11, 0x1F, 0x01, 0x02, 0x0C, 0x00}, // 9
+    {0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x00}, // life pip
+};
+
+static void tile_plot(int tile, int x, int y, int col) {
+    int at = tile * 16 + y * 2 + (x >> 2);
+    int sh = (x & 3) * 4;
+    OBJ_VRAM[at] = (u16)((OBJ_VRAM[at] & ~(15 << sh)) | (col << sh));
+}
+
+// placeholder drone: red ring, dark fill, orange core, 16x16
+static int enemy_colour(int x, int y) {
+    int dx = 2 * x - 15, dy = 2 * y - 15;
+    int q = dx * dx + dy * dy;
+    if (q > 392) return 0;
+    if (q > 242) return 6;
+    if (q > 50) return 7;
+    return 8;
+}
+
+static void build_tiles(void) {
+    for (int i = 0; i < 16 * 16; i++) OBJ_VRAM[16 * 16 + i] = 0;  // tiles 16..31
+    for (int y = 2; y < 6; y++)                                  // bullet: 4x4 hot core
+        for (int x = 2; x < 6; x++)
+            tile_plot(BULLET_TILE, x, y, 5);
+    for (int y = 0; y < 16; y++)                                 // enemy drone
+        for (int x = 0; x < 16; x++) {
+            int c = enemy_colour(x, y);
+            if (!c) continue;
+            int t = ENEMY_TILE + (y >> 3) * 2 + (x >> 3);
+            tile_plot(t, x & 7, y & 7, c);
+        }
+    for (int g = 0; g < 11; g++)                                // font + pip
+        for (int y = 0; y < 7; y++)
+            for (int x = 0; x < 5; x++)
+                if ((FONT[g][y] >> (4 - x)) & 1)
+                    tile_plot(DIGIT_TILE + g, x, y, g == 10 ? 6 : 15);
+}
+
+static void clear_field(void) {
+    for (int i = 0; i < MAX_BULLETS; i++) bullets[i].active = 0;
+    for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = 0;
+    score = 0;
+    lives = 3;
+    over = 0;
+    invuln = 0;
+    cool = 0;
+}
+
+void game_init(void) {
+    OBJ_PAL[5] = RGB15(31, 28, 8);    // bullet: hot yellow
+    OBJ_PAL[6] = RGB15(30, 4, 4);     // enemy red / life pips
+    OBJ_PAL[7] = RGB15(13, 2, 2);     // enemy dark fill
+    OBJ_PAL[8] = RGB15(30, 15, 4);    // enemy orange core
+    OBJ_PAL[15] = RGB15(31, 31, 31);  // HUD digits: white
+    build_tiles();
+    frame = 0;
+    rng = 0x12345678;
+    clear_field();
+}
+
+int game_is_over(void) { return over; }
+
+static void fire(s32 px, s32 py, s32 yaw) {
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (bullets[i].active) continue;
+        s32 s = isin(yaw), c = icos(yaw);
+        bullets[i].x = px + ((s * 5120) >> 8);    // nose, 20 px ahead
+        bullets[i].y = py - ((c * 5120) >> 8);
+        bullets[i].vx = (s * BULLET_SPEED) >> 8;
+        bullets[i].vy = -((c * BULLET_SPEED) >> 8);
+        bullets[i].life = BULLET_LIFE;
+        bullets[i].active = 1;
+        return;
+    }
+}
+
+// aim enemy i at the player (shortest way round the wrapping world)
+static void aim_at(int i, s32 px, s32 py) {
+    s32 dx = wrap_delta(px - enemies[i].x);
+    s32 dy = wrap_delta(py - enemies[i].y);
+    s32 ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+    s32 m = ax > ay ? ax : ay;
+    if (m < 256) m = 256;
+    enemies[i].vx = dx * enemies[i].spd / m;
+    enemies[i].vy = dy * enemies[i].spd / m;
+}
+
+static void spawn(s32 px, s32 py) {
+    if ((frame % SPAWN_EVERY) != 0) return;
+    int n = 0;
+    for (int i = 0; i < MAX_ENEMIES; i++) n += enemies[i].active;
+    if (n >= 6) return;
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (enemies[i].active) continue;
+        u32 r = next_rand();
+        s32 a = (s32)((r & 255) << 8);
+        s32 s = isin(a), c = icos(a);
+        enemies[i].x = (px + ((s * SPAWN_DIST) >> 8)) & WRAPMASK;
+        enemies[i].y = (py - ((c * SPAWN_DIST) >> 8)) & WRAPMASK;
+        enemies[i].spd = ENEMY_SPEED + (s32)(r % 100);
+        aim_at(i, px, py);
+        enemies[i].active = 1;
+        return;
+    }
+}
+
+static void step_things(s32 px, s32 py) {
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (!bullets[i].active) continue;
+        bullets[i].x = (bullets[i].x + bullets[i].vx) & WRAPMASK;
+        bullets[i].y = (bullets[i].y + bullets[i].vy) & WRAPMASK;
+        if (--bullets[i].life <= 0) bullets[i].active = 0;
+    }
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (!enemies[i].active) continue;
+        if (((frame + i * 7) % REAIM_EVERY) == 0) aim_at(i, px, py);  // pursuit
+        enemies[i].x = (enemies[i].x + enemies[i].vx) & WRAPMASK;
+        enemies[i].y = (enemies[i].y + enemies[i].vy) & WRAPMASK;
+        s32 dx = wrap_delta(px - enemies[i].x) >> 8;
+        s32 dy = wrap_delta(py - enemies[i].y) >> 8;
+        if (dx * dx + dy * dy > 420 * 420) enemies[i].active = 0;  // lost it
+    }
+}
+
+static void collide(s32 px, s32 py) {
+    for (int b = 0; b < MAX_BULLETS; b++) {
+        if (!bullets[b].active) continue;
+        for (int e = 0; e < MAX_ENEMIES; e++) {
+            if (!enemies[e].active) continue;
+            s32 dx = wrap_delta(bullets[b].x - enemies[e].x) >> 8;
+            s32 dy = wrap_delta(bullets[b].y - enemies[e].y) >> 8;
+            if (dx * dx + dy * dy < 14 * 14) {
+                bullets[b].active = 0;
+                enemies[e].active = 0;
+                score += KILL_SCORE;
+                break;
+            }
+        }
+    }
+    if (invuln) return;
+    for (int e = 0; e < MAX_ENEMIES; e++) {
+        if (!enemies[e].active) continue;
+        s32 dx = wrap_delta(px - enemies[e].x) >> 8;
+        s32 dy = wrap_delta(py - enemies[e].y) >> 8;
+        if (dx * dx + dy * dy < 24 * 24) {
+            for (int k = 0; k < MAX_ENEMIES; k++) enemies[k].active = 0;
+            invuln = 120;
+            if (--lives <= 0) {
+                lives = 0;
+                over = 1;
+            }
+            return;
+        }
+    }
+}
+
+int game_update(s32 px, s32 py, s32 yaw, s32 camYaw) {
+    frame++;
+    cam_c = icos(camYaw);
+    cam_s = isin(camYaw);
+    cam_ox = px - (cam_c * JX - cam_s * JY);
+    cam_oy = py - (cam_s * JX + cam_c * JY);
+    u16 k = (u16)(~REG_KEYINPUT & 0x3FF);
+    if (over) {
+        if (k & KEY_START) {
+            clear_field();
+            frame = 0;
+            rng = 0x12345678;
+            return 1;   // caller resets the jet to spawn
+        }
+        return 0;
+    }
+    if (cool) cool--;
+#ifdef AUTOFIRE
+    if (!cool) { fire(px, py, yaw); cool = FIRE_COOL; }  // headless test hook
+#else
+    if ((k & KEY_B) && !cool) {
+        fire(px, py, yaw);
+        cool = FIRE_COOL;
+    }
+#endif
+    spawn(px, py);
+    step_things(px, py);
+    collide(px, py);
+    if (invuln) invuln--;
+    return 0;
+}
+
+// world (8.8) -> screen pixels through the frozen camera transform
+static int w2sx(s32 wx, s32 wy) {
+    s32 dx = wrap_delta(wx - cam_ox), dy = wrap_delta(wy - cam_oy);
+    return (int)(((cam_c * dx >> 8) + (cam_s * dy >> 8)) >> 8);
+}
+static int w2sy(s32 wx, s32 wy) {
+    s32 dx = wrap_delta(wx - cam_ox), dy = wrap_delta(wy - cam_oy);
+    return (int)(((-cam_s * dx >> 8) + (cam_c * dy >> 8)) >> 8);
+}
+
+static void spr(int n, int x, int y, int tile, int sizebit) {
+    if (x < -24 || x > 240 + 24 || y < -24 || y > 160 + 24) {
+        OAM[n * 4] = 0x0200;   // hide (GBA coords wrap, so clip explicitly)
+        return;
+    }
+    OAM[n * 4] = (u16)(y & 0xFF);
+    OAM[n * 4 + 1] = (u16)((x & 0x1FF) | sizebit);
+    OAM[n * 4 + 2] = (u16)tile;
+}
+
+void game_draw(void) {
+    if (invuln && ((frame >> 3) & 1))   // hit blink
+        OAM[0] = 0x0200;
+    else
+        OAM[0] = (u16)(((JY - 32) & 0xFF) | (3 << 8));
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (!bullets[i].active) {
+            OAM[(BULLET_SPR + i) * 4] = 0x0200;
+            continue;
+        }
+        spr(BULLET_SPR + i, w2sx(bullets[i].x, bullets[i].y) - 4,
+            w2sy(bullets[i].x, bullets[i].y) - 4, BULLET_TILE, 0);
+    }
+    for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (!enemies[i].active) {
+            OAM[(ENEMY_SPR + i) * 4] = 0x0200;
+            continue;
+        }
+        spr(ENEMY_SPR + i, w2sx(enemies[i].x, enemies[i].y) - 8,
+            w2sy(enemies[i].x, enemies[i].y) - 8, ENEMY_TILE, 1 << 14);
+    }
+    int v = score;   // 6-digit score, top-left
+    for (int i = 5; i >= 0; i--) {
+        int d = v % 10;
+        v /= 10;
+        int n = SCORE_SPR + i;
+        OAM[n * 4] = 4;
+        OAM[n * 4 + 1] = (u16)(4 + i * 9);
+        OAM[n * 4 + 2] = (u16)(DIGIT_TILE + d);
+    }
+    for (int i = 0; i < 3; i++) {   // life pips, top-right
+        int n = PIP_SPR + i;
+        if (i < lives) {
+            OAM[n * 4] = 4;
+            OAM[n * 4 + 1] = (u16)(228 - i * 9);
+            OAM[n * 4 + 2] = PIP_TILE;
+        } else {
+            OAM[n * 4] = 0x0200;
+        }
+    }
+}

@@ -1,0 +1,119 @@
+// Fighter jet, GBA edition: overhead view.
+//   terrain = Mode 2 affine background (hardware rotates/scrolls it)
+//   jet     = affine sprite (hardware rotates it)
+// Maths is 8.8 fixed point; angles are 16-bit (65536 = one turn), yaw grows clockwise.
+// Controls: left/right turn, A thrusters.
+#include "gba.h"
+#include "sin_lut.h"
+#include "world.h"
+
+// flight tuning (scene.ts defaults, converted to per-frame fixed point at 60 fps)
+#define SPEED      393    // 92 px/s, 8.8 px per frame
+#define MAX_RATE   217    // agility 1.25 rad/s, in angle units per frame
+#define CAM_NUM    3      // cameraFollow 0.6 = 3/5
+#define CAM_DEN    5
+
+#define JX 120            // where the jet sits on screen
+#define JY 108
+
+static inline s32 isin(s32 a) { return SIN_LUT[((u32)a >> 8) & 255]; }
+static inline s32 icos(s32 a) { return SIN_LUT[(((u32)a >> 8) + 64) & 255]; }
+
+// ── placeholder jet art: 32x32, 4 bpp, drawn top-down with the nose up
+static int in_jet(int x, int y) {
+    int dx = (2 * x - 31); if (dx < 0) dx = -dx;
+    if (y < 3 || y > 29) return 0;
+    int nose = y - 2 < 5 ? y - 2 : 5;
+    if (dx <= nose) return 1;                              // fuselage
+    return y >= 14 && y <= 26 && dx <= 5 + 2 * (y - 14);   // delta wing
+}
+static int jet_colour(int x, int y) {                      // 0 clear, 1 body, 2 canopy, 3 tips, 4 outline
+    if (!in_jet(x, y)) return 0;
+    if (!in_jet(x - 1, y) || !in_jet(x + 1, y) || !in_jet(x, y - 1) || !in_jet(x, y + 1)) return 4;
+    int dx = (2 * x - 31); if (dx < 0) dx = -dx;
+    if (y >= 8 && y <= 12 && dx <= 3) return 2;
+    if (y >= 14 && dx >= 24) return 3;
+    return 1;
+}
+static void sprite_init(void) {
+    OBJ_PAL[1] = RGB15(10, 11, 13);   // body
+    OBJ_PAL[2] = RGB15(4, 17, 20);    // canopy
+    OBJ_PAL[3] = RGB15(30, 11, 2);    // accent
+    OBJ_PAL[4] = RGB15(1, 1, 3);      // outline
+    for (int i = 0; i < 256; i++) OBJ_VRAM[i] = 0;
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x++) {
+            int c = jet_colour(x, y);
+            if (!c) continue;
+            int tile = (y >> 3) * 4 + (x >> 3);            // 1D mapping, 4 tiles per row
+            int at = tile * 16 + (y & 7) * 2 + ((x & 7) >> 2);
+            int sh = (x & 3) * 4;
+            OBJ_VRAM[at] = (u16)((OBJ_VRAM[at] & ~(15 << sh)) | (c << sh));
+        }
+    for (int i = 0; i < 128; i++) OAM[i * 4] = 0x0200;      // hide every sprite
+    OAM[0] = (u16)(((JY - 32) & 0xFF) | (3 << 8));           // sprite 0: affine, double-size box (64x64)
+    OAM[1] = (u16)(((JX - 32) & 0x1FF) | (2 << 14));         // 32x32, affine group 0
+    OAM[2] = 0;                                              // tile 0, palette 0
+}
+
+// ── state
+static s32 px, py;          // jet position in the 1024 px world, 8.8
+static s32 yaw, camYaw;     // unbounded; only the low 16 bits matter for sin/cos
+static s32 yawRate, boost;  // boost 0..256
+
+static void update(void) {
+    u16 k = (u16)(~REG_KEYINPUT & 0x3FF);
+    int turn = ((k & KEY_RIGHT) ? 1 : 0) - ((k & KEY_LEFT) ? 1 : 0);
+
+    yawRate += (turn * MAX_RATE - yawRate) / 24;
+    yaw += yawRate;
+    boost += (((k & KEY_A) ? 256 : 0) - boost) / 8;
+
+    s32 speed = SPEED + (SPEED * 4 / 5) * boost / 256;      // up to 1.8x
+    px = (px + ((isin(yaw) * speed) >> 8)) & ((WORLD_PX << 8) - 1);
+    py = (py - ((icos(yaw) * speed) >> 8)) & ((WORLD_PX << 8) - 1);
+
+    // camera turns part of the way with the jet, a beat late
+    camYaw += (yaw * CAM_NUM / CAM_DEN - camYaw) / 38;
+    // keep the numbers small without a visible jump: 5 turns of yaw = exactly 3 turns of camera
+    if (yaw > 5 * 65536)  { yaw -= 5 * 65536; camYaw -= 3 * 65536; }
+    if (yaw < -5 * 65536) { yaw += 5 * 65536; camYaw += 3 * 65536; }
+}
+
+// call right after VBlank starts
+static void apply(void) {
+    // background: screen up points along camYaw, and the jet's world position lands on (JX, JY)
+    s32 c = icos(camYaw), s = isin(camYaw);
+    REG_BG2PA = (s16)c;  REG_BG2PB = (s16)-s;
+    REG_BG2PC = (s16)s;  REG_BG2PD = (s16)c;
+    REG_BG2X = px - (c * JX - s * JY);
+    REG_BG2Y = py - (s * JX + c * JY);
+
+    // sprite: rotated by the jet's heading relative to the camera
+    s32 phi = yaw - camYaw;
+    s32 c2 = icos(phi), s2 = isin(phi);
+    OAM[3]  = (u16)c2;   // PA
+    OAM[7]  = (u16)s2;   // PB
+    OAM[11] = (u16)-s2;  // PC
+    OAM[15] = (u16)c2;   // PD
+}
+
+static void vsync(void) {
+    while (REG_VCOUNT >= 160) {}
+    while (REG_VCOUNT < 160) {}
+}
+
+int main(void) {
+    REG_DISPCNT = DCNT_BLANK;           // screen off while loading
+    world_init(7);
+    sprite_init();
+    REG_BG2CNT = BG2_AFFINE_1024;
+    px = py = (WORLD_PX / 2) << 8;
+    REG_DISPCNT = DCNT_MODE2 | DCNT_BG2 | DCNT_OBJ | DCNT_OBJ_1D;
+
+    for (;;) {
+        update();
+        vsync();
+        apply();
+    }
+}

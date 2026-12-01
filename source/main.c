@@ -16,9 +16,9 @@
 // Flight tuning (per-frame fixed point at 60 fps)
 #define SPEED           (393 / WORLD_SCALE)
 #define FULL_SPEED      (SPEED + (SPEED * 4 / 5))
-#define MAX_RATE        217          // turn rate cap (angle units/frame)
-#define YAW_SMOOTH_FP8  11           // ~1/23.3 per frame (matches original /24)
-#define CAM_SMOOTH_FP8  7            // ~1/36.6 per frame (matches original /38)
+#define MAX_RATE        720          // snappy fighter-jet turn rate (~240 deg/s, ~40 px turn radius)
+#define YAW_SMOOTH_FP8  72           // ~28%/frame (~50 ms bite & stop: nervous, responsive feel)
+#define CAM_SMOOTH_FP8  24           // ~9.4%/frame (~170 ms camera follow so view tracks fast banks)
 #define DOUBLE_TAP_WIN  20u          // frames for double-tap 180 flip
 
 typedef struct {

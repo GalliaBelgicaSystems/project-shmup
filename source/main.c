@@ -24,20 +24,22 @@ static inline s32 isin(s32 a) { return SIN_LUT[((u32)a >> 8) & 255]; }
 static inline s32 icos(s32 a) { return SIN_LUT[(((u32)a >> 8) + 64) & 255]; }
 
 #ifndef HAVE_JET_ART
-// ── placeholder jet art: 32x32, 4 bpp, drawn top-down with the nose up
-static int in_jet(int x, int y) {
+// ── placeholder jet art: 32x32 top-down nose-up design, sampled at half
+// resolution so the fallback matches the exported 16x16 footprint
+static int in_jet32(int x, int y) {
     int dx = (2 * x - 31); if (dx < 0) dx = -dx;
     if (y < 3 || y > 29) return 0;
     int nose = y - 2 < 5 ? y - 2 : 5;
     if (dx <= nose) return 1;                              // fuselage
     return y >= 14 && y <= 26 && dx <= 5 + 2 * (y - 14);   // delta wing
 }
-static int jet_colour(int x, int y) {                      // 0 clear, 1 body, 2 canopy, 3 tips, 4 outline
-    if (!in_jet(x, y)) return 0;
-    if (!in_jet(x - 1, y) || !in_jet(x + 1, y) || !in_jet(x, y - 1) || !in_jet(x, y + 1)) return 4;
-    int dx = (2 * x - 31); if (dx < 0) dx = -dx;
-    if (y >= 8 && y <= 12 && dx <= 3) return 2;
-    if (y >= 14 && dx >= 24) return 3;
+static int jet_colour(int x, int y) {    // 0 clear, 1 body, 2 canopy, 3 tips, 4 outline
+    int X = x * 2, Y = y * 2;
+    if (!in_jet32(X, Y)) return 0;
+    if (!in_jet32(X - 2, Y) || !in_jet32(X + 2, Y) || !in_jet32(X, Y - 2) || !in_jet32(X, Y + 2)) return 4;
+    int dx = (2 * X - 31); if (dx < 0) dx = -dx;
+    if (Y >= 8 && Y <= 12 && dx <= 3) return 2;
+    if (Y >= 14 && dx >= 24) return 3;
     return 1;
 }
 #endif
@@ -45,26 +47,26 @@ static int jet_colour(int x, int y) {                      // 0 clear, 1 body, 2
 static void sprite_init(void) {
 #ifdef HAVE_JET_ART
     for (int i = 0; i < 16; i++) OBJ_PAL[i] = JET_SPR_PAL[i];
-    for (int i = 0; i < 256; i++) OBJ_VRAM[i] = JET_SPR_TILES[i];
+    for (int i = 0; i < 64; i++) OBJ_VRAM[i] = JET_SPR_TILES[i];   // tiles 0..3
 #else
     OBJ_PAL[1] = RGB15(10, 11, 13);   // body
     OBJ_PAL[2] = RGB15(4, 17, 20);    // canopy
     OBJ_PAL[3] = RGB15(30, 11, 2);    // accent
     OBJ_PAL[4] = RGB15(1, 1, 3);      // outline
-    for (int i = 0; i < 256; i++) OBJ_VRAM[i] = 0;
-    for (int y = 0; y < 32; y++)
-        for (int x = 0; x < 32; x++) {
+    for (int i = 0; i < 64; i++) OBJ_VRAM[i] = 0;   // tiles 0..3
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) {
             int c = jet_colour(x, y);
             if (!c) continue;
-            int tile = (y >> 3) * 4 + (x >> 3);            // 1D mapping, 4 tiles per row
+            int tile = (y >> 3) * 2 + (x >> 3);            // 1D mapping, 2 tiles per row
             int at = tile * 16 + (y & 7) * 2 + ((x & 7) >> 2);
             int sh = (x & 3) * 4;
             OBJ_VRAM[at] = (u16)((OBJ_VRAM[at] & ~(15 << sh)) | (c << sh));
         }
 #endif
     for (int i = 0; i < 128; i++) OAM[i * 4] = 0x0200;      // hide every sprite
-    OAM[0] = (u16)(((JY - 32) & 0xFF) | (3 << 8));           // sprite 0: affine, double-size box (64x64)
-    OAM[1] = (u16)(((JX - 32) & 0x1FF) | (2 << 14));         // 32x32, affine group 0
+    OAM[0] = (u16)(((JY - 16) & 0xFF) | (3 << 8));          // sprite 0: affine, double-size box (32x32)
+    OAM[1] = (u16)(((JX - 16) & 0x1FF) | (1 << 14));        // 16x16, affine group 0
     OAM[2] = 0;                                              // tile 0, palette 0
 }
 

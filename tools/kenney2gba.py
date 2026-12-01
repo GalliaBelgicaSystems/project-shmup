@@ -2,8 +2,9 @@
 """Convert Kenney pixel-shmup art to GBA sprite data.
 
 Reads assets/kenney/{ship_player,ship_enemy,tiles}.png and writes:
-  include/jet_sprite.h, source/jet_sprite.c  (JET_SPR_PAL[16], JET_SPR_TILES[256],
-      shared 15-colour OBJ palette + 32x32 player at tiles 0..15)
+  include/jet_sprite.h, source/jet_sprite.c  (JET_SPR_PAL[16], JET_SPR_TILES[64],
+      shared 15-colour OBJ palette + 16x16 player at tiles 0..3, same
+      footprint as the enemies so more of the screen stays visible)
   include/game_sprites.h, source/game_sprites.c  (GAME_SPR_TILES[256],
       tiles 16..31: bullet tile 16, enemy tiles 17..20, rest zero for the
       runtime-drawn digit/pip font in game.c)
@@ -86,6 +87,7 @@ def main():
 
     player = load_rgba(PLAYER_PNG)
     assert player.size == (32, 32), player.size
+    player = player.resize((16, 16), Image.NEAREST)  # same footprint as enemies
     enemy = load_rgba(ENEMY_PNG).resize((16, 16), Image.NEAREST)
 
     sheet = load_rgba(TILES_PNG)
@@ -93,10 +95,10 @@ def main():
     bx, by = BOLT_COL * 17, BOLT_ROW * 17
     bolt = sheet.crop((bx, by, bx + 16, by + 16)).resize((8, 8), Image.NEAREST)
 
-    player = bbox_centered(player, 32)
+    player = bbox_centered(player, 16)
     enemy = bbox_centered(enemy, 16)
 
-    sprites = {"player": (player, 32, 32), "enemy": (enemy, 16, 16), "bolt": (bolt, 8, 8)}
+    sprites = {"player": (player, 16, 16), "enemy": (enemy, 16, 16), "bolt": (bolt, 8, 8)}
 
     # shared palette from all opaque pixels
     counts = {}
@@ -152,7 +154,7 @@ def main():
             out.append(slot_of[best])
         return out
 
-    # pack 1D 4bpp tiles: tiles 0..15 player 32x32, 16 bullet, 17..20 enemy
+    # pack 1D 4bpp tiles: tiles 0..3 player 16x16, 16 bullet, 17..20 enemy
     jet_words, game_words = [], [0] * 256
 
     def pack(words, base, img, W, H):
@@ -166,8 +168,8 @@ def main():
                 sh = (x & 3) * 4
                 words[at] = (words[at] & ~(15 << sh)) | (col << sh)
 
-    jet = [0] * 256
-    pack(jet, 0, player, 32, 32)
+    jet = [0] * 64
+    pack(jet, 0, player, 16, 16)
     game = [0] * 256
     pack(game, 0, bolt, 8, 8)          # global tile 16 -> game[0..15]
     # enemy 16x16 (2x2 tiles) starts at global tile 17 -> game[16..79]
@@ -189,10 +191,11 @@ def main():
     pal16 = [rgb15(c) for c in pal]
 
     jet_h = (banner + "#pragma once\n#include \"gba.h\"\n\n"
-             "// 32x32 player jet (tiles 0..15), shared OBJ palette bank 0\n"
+             "// 16x16 player jet (tiles 0..3, same footprint as the enemies),\n"
+             "// shared OBJ palette bank 0\n"
              "// slot 5 bullet, 6/7/8 enemy, 15 white; slot 0 transparent\n"
              "extern const u16 JET_SPR_PAL[16];\n"
-             "extern const u16 JET_SPR_TILES[256];\n")
+             "extern const u16 JET_SPR_TILES[64];\n")
     jet_c = (banner + "#include \"jet_sprite.h\"\n\n"
              + carray("u16", "JET_SPR_PAL", pal16, 8) + "\n"
              + carray("u16", "JET_SPR_TILES", jet, 8))

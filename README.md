@@ -17,11 +17,13 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 
 The jet flies flat out at all times. Up to 3 red drones chase you, hanging
 back behind your tail and firing straight red bolts — faster than you, so
-dodge by turning (a double-tap 180 puts you behind them). They climb and
-dive to match your height; the left bar shows altitude (marker = current
-height, top = max) and the camera zooms out as you climb. Touching a drone
-is harmless — only bolts hurt. +100 per kill, 3 lives, score top-left,
-lives top-right.
+dodge by turning (a double-tap 180 puts you behind them) or by changing
+altitude: bolts only connect near your height, so climb or dive away from
+a volley to dodge it. They climb and dive to match your height; the left
+bar shows altitude (marker = current height, top = max) and the camera
+zooms out as you climb. Touching a drone is harmless — only bolts hurt.
++100 per kill, 3 lives, score top-left, lives top-right. The jet is the
+same 16x16 size as the drones now, so more of the screen stays visible.
 
 ## Build
 

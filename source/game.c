@@ -38,6 +38,8 @@
 #define BAR_TILE 32      // white outline column, transparent middle
 #define MARK_TILE 33     // solid white bar
 #define SHADOW_TILE 34   // dark blob, drawn with palette bank 2 slot 5
+#define ALT_HIT_WINDOW 48  // bullets only connect near your altitude:
+                             // climb/dive away from a volley to dodge it
 
 #define BULLET_SPEED 1100    // subpixels/frame (~4.3 px)
 #define BULLET_LIFE 75
@@ -50,13 +52,13 @@
 #define SPAWN_DIST (220 * 256)
 #define TRAIL_DIST (120 * 256)   // enemies hold this far behind the jet, not on top of it
 #define EBULLET_SPEED 900    // straight shots: faster than the jet, so trailing
-                             // fire connects; dodge by turning, not by outrunning
+                             // fire can catch you; dodge with height or turns
 #define EBULLET_LIFE 170
 #define KILL_SCORE 100
 
-static struct { s32 x, y, vx, vy; int life, active; } bullets[MAX_BULLETS];
+static struct { s32 x, y, vx, vy; int life, active, alt; } bullets[MAX_BULLETS];
 static struct { s32 x, y, vx, vy; int active, spd, cool, alt; } enemies[MAX_ENEMIES];
-static struct { s32 x, y, vx, vy; int life, active; } ebullets[MAX_EBULLETS];
+static struct { s32 x, y, vx, vy; int life, active, alt; } ebullets[MAX_EBULLETS];
 static int score, lives, over, invuln, cool, frame;
 static u32 rng = 0x12345678;
 static s32 cam_ox, cam_oy, cam_c, cam_s;   // frozen camera transform for drawing
@@ -196,6 +198,7 @@ static void fire(s32 px, s32 py, s32 yaw) {
         bullets[i].vx = (s * BULLET_SPEED) >> 8;
         bullets[i].vy = -((c * BULLET_SPEED) >> 8);
         bullets[i].life = BULLET_LIFE;
+        bullets[i].alt = cam_alt;   // straight and level: dives dodge, climbs engage
         bullets[i].active = 1;
         return;
     }
@@ -247,6 +250,7 @@ static void enemy_fire(int i, s32 px, s32 py) {
         ebullets[b].vx = dx * EBULLET_SPEED / m;
         ebullets[b].vy = dy * EBULLET_SPEED / m;
         ebullets[b].life = EBULLET_LIFE;
+        ebullets[b].alt = enemies[i].alt;   // straight and level like yours
         ebullets[b].active = 1;
         return;
     }
@@ -299,6 +303,9 @@ static void collide(s32 px, s32 py) {
         if (!bullets[b].active) continue;
         for (int e = 0; e < MAX_ENEMIES; e++) {
             if (!enemies[e].active) continue;
+            int da = bullets[b].alt - enemies[e].alt;   // dives dodge, climbs engage
+            if (da < 0) da = -da;
+            if (da >= ALT_HIT_WINDOW) continue;
             s32 dx = wrap_delta(bullets[b].x - enemies[e].x) >> 8;
             s32 dy = wrap_delta(bullets[b].y - enemies[e].y) >> 8;
             if (dx * dx + dy * dy < 14 * 14) {
@@ -313,6 +320,9 @@ static void collide(s32 px, s32 py) {
     // enemies no longer kamikaze: only their straight shots can hurt the jet
     for (int b = 0; b < MAX_EBULLETS; b++) {
         if (!ebullets[b].active) continue;
+        int da = cam_alt - ebullets[b].alt;   // flying at another height dodges
+        if (da < 0) da = -da;
+        if (da >= ALT_HIT_WINDOW) continue;
         s32 dx = wrap_delta(px - ebullets[b].x) >> 8;
         s32 dy = wrap_delta(py - ebullets[b].y) >> 8;
         if (dx * dx + dy * dy < 14 * 14) {
@@ -388,7 +398,9 @@ void game_draw(void) {
     if (invuln && ((frame >> 3) & 1))   // hit blink
         OAM[0] = 0x0200;
     else
-        OAM[0] = (u16)(((JY - 32) & 0xFF) | (3 << 8));
+        OAM[0] = (u16)(((JY - 16) & 0xFF) | (3 << 8));   // affine, double-size 32x32 box
+    OAM[1] = (u16)(((JX - 16) & 0x1FF) | (1 << 14));     // 16x16, affine group 0
+    OAM[2] = 0;                                          // tile 0, palette 0
     for (int i = 0; i < MAX_BULLETS; i++) {
         if (!bullets[i].active) {
             OAM[(BULLET_SPR + i) * 4] = 0x0200;

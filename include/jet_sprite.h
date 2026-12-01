@@ -2,7 +2,8 @@
 #pragma once
 #include "gba.h"
 
-// 32x32 player jet (tiles 0..15), shared OBJ palette bank 0
+// 16x16 player jet (tiles 0..3, same footprint as the enemies),
+// shared OBJ palette bank 0
 // slot 5 bullet, 6/7/8 enemy, 15 white; slot 0 transparent
 extern const u16 JET_SPR_PAL[16];
-extern const u16 JET_SPR_TILES[256];
+extern const u16 JET_SPR_TILES[64];

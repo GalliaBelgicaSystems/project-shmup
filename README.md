@@ -19,8 +19,7 @@ The jet flies flat out at all times. Up to 3 red drones circle around you,
 regularly crossing in front, and fire straight red bolts — faster than you,
 so dodge by turning (a double-tap 180 puts you behind them) or by changing
 altitude: bolts only connect near your height, so climb or dive away from
-a volley to dodge it. They climb and dive to match your height (ground
-shadows show their offset); the left bar shows altitude (marker = current
+a volley to dodge it. They climb and dive to match your height: ground shadows track every plane, big and close when low, small and far when high. The left bar shows altitude (marker = current
 height, top = max) and the camera zooms out as you climb. Touching a drone
 is harmless — only bolts hurt. +100 per kill, health starts at 100% and
 each hit costs 10%. Score top-left, health top-right, altitude bar at the

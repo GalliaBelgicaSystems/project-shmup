@@ -143,6 +143,9 @@
             pkgs.git
             pkgs.python3
             pkgs.python3Packages.pillow
+        # headless playtesting: screenshots + scripted input
+        pkgs.imagemagick
+        pkgs.xdotool
           ];
 
           shellHook = ''

@@ -4,8 +4,8 @@
 // 13..20 enemies (16x16), 21..25 score digits, 26..29 health readout,
 // 30..45 enemy bullets (8x8, same tile, red palette bank 1),
 // 46..60 altitude bar track, 61 altitude marker,
-// 62..69 enemy shadows (16x16, dark palette bank 2).
-// Tiles 16..31, 34 and OBJ palette slots 5..8,15 are ours; jet art keeps 0..15
+// 62..69 enemy shadows, 70 your shadow (16x16, dark palette bank 2).
+// Tiles 16..31, 32..42 and OBJ palette slots 5..8,15 are ours; jet art keeps 0..15
 // and slots 0..4 (a future exported jet should leave our slots alone).
 #include "game.h"
 #include "sin_lut.h"
@@ -37,7 +37,10 @@
 #define SHADOW_SPR 62    // 8 enemy shadows on the ground below them
 #define BAR_TILE 32      // white outline column, transparent middle
 #define MARK_TILE 33     // solid white bar
-#define SHADOW_TILE 34   // dark blob, drawn with palette bank 2 slot 5
+#define SHADOW_L_TILE 34 // 16x16 dark blob (tiles 34..37), low altitude
+#define SHADOW_M_TILE 38 // 16x16 medium blob (tiles 38..41), mid altitude
+#define SHADOW_S_TILE 42 // 8x8 small blob, high altitude; all palette bank 2 slot 5
+#define PLAYER_SHADOW_SPR 70
 #define ALT_HIT_WINDOW 48  // bullets only connect near your altitude:
                              // climb/dive away from a volley to dodge it
 
@@ -100,6 +103,21 @@ static void tile_plot(int tile, int x, int y, int col) {
     OBJ_VRAM[at] = (u16)((OBJ_VRAM[at] & ~(15 << sh)) | (col << sh));
 }
 
+// 16x16 art into 4 sequential GBA tiles (1D: TL, TR, BL, BR)
+static void tile_plot16(int tile, int x, int y, int col) {
+    int t = tile + (y >> 3) * 2 + (x >> 3);
+    tile_plot(t, x & 7, y & 7, col);
+}
+
+// filled circle in a 16x16 tile block; (0,0)-(15,15), radius squared = r2
+static void blob16(int tile, int r2, int col) {
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) {
+            int dx = 2 * x - 15, dy = 2 * y - 15;
+            if (dx * dx + dy * dy <= r2) tile_plot16(tile, x, y, col);
+        }
+}
+
 #ifndef HAVE_GAME_ART
 // placeholder drone: red ring, dark fill, orange core, 16x16
 static int enemy_colour(int x, int y) {
@@ -113,7 +131,7 @@ static int enemy_colour(int x, int y) {
 #endif
 
 static void build_tiles(void) {
-    for (int i = 0; i < 19 * 16; i++) OBJ_VRAM[16 * 16 + i] = 0;  // tiles 16..34
+    for (int i = 0; i < 27 * 16; i++) OBJ_VRAM[16 * 16 + i] = 0;  // tiles 16..42
 #ifdef HAVE_GAME_ART
     for (int i = 0; i < 256; i++) OBJ_VRAM[16 * 16 + i] = GAME_SPR_TILES[i];
 #else
@@ -140,10 +158,12 @@ static void build_tiles(void) {
     for (int y = 2; y < 6; y++)                                 // altitude marker bar
         for (int x = 0; x < 8; x++)
             tile_plot(MARK_TILE, x, y, 15);
-    for (int y = 0; y < 16; y++)                                // enemy shadow blob
-        for (int x = 0; x < 16; x++) {
-            int dx = 2 * x - 15, dy = 2 * y - 15;
-            if (dx * dx + dy * dy <= 200) tile_plot(SHADOW_TILE, x, y, 5);
+    blob16(SHADOW_L_TILE, 200, 5);   // big soft shadow, low altitude
+    blob16(SHADOW_M_TILE, 100, 5);   // medium shadow, mid altitude
+    for (int y = 0; y < 8; y++)      // small shadow, high altitude
+        for (int x = 0; x < 8; x++) {
+            int dx = 2 * x - 7, dy = 2 * y - 7;
+            if (dx * dx + dy * dy <= 40) tile_plot(SHADOW_S_TILE, x, y, 5);
         }
 }
 
@@ -398,6 +418,19 @@ static void spr(int n, int x, int y, int tile, int sizebit, int palbank) {
     OAM[n * 4 + 2] = (u16)(tile | (palbank << 12));
 }
 
+// shadow for a plane at absolute altitude alt, drawn at its ground point:
+// low = big blob just below, high = small blob far below (sun straight above)
+static void draw_shadow(int n, int sx, int sy, int alt) {
+    int dy = alt >> 2;
+    if (dy > 48) dy = 48;
+    if (alt < 85)
+        spr(n, sx - 8, sy - 8 + dy, SHADOW_L_TILE, 1 << 14, 2);
+    else if (alt < 170)
+        spr(n, sx - 8, sy - 8 + dy, SHADOW_M_TILE, 1 << 14, 2);
+    else
+        spr(n, sx - 4, sy - 4 + dy, SHADOW_S_TILE, 0, 2);
+}
+
 void game_draw(void) {
     if (invuln && ((frame >> 3) & 1))   // hit blink
         OAM[0] = 0x0200;
@@ -405,6 +438,7 @@ void game_draw(void) {
         OAM[0] = (u16)(((JY - 16) & 0xFF) | (3 << 8));   // affine, double-size 32x32 box
     OAM[1] = (u16)(((JX - 16) & 0x1FF) | (1 << 14));     // 16x16, affine group 0
     OAM[2] = 0;                                          // tile 0, palette 0
+    draw_shadow(PLAYER_SHADOW_SPR, JX, JY, cam_alt);     // yours follows you
     for (int i = 0; i < MAX_BULLETS; i++) {
         if (!bullets[i].active) {
             OAM[(BULLET_SPR + i) * 4] = 0x0200;
@@ -429,11 +463,8 @@ void game_draw(void) {
         }
         int ex = w2sx(enemies[i].x, enemies[i].y);
         int ey = w2sy(enemies[i].x, enemies[i].y);
-        int dy = (cam_alt - enemies[i].alt) / 6;  // float above the shadow
-        if (dy < 0) dy = 0;
-        if (dy > 40) dy = 40;
-        spr(SHADOW_SPR + i, ex - 8, ey - 8, SHADOW_TILE, 1 << 14, 2);
-        spr(ENEMY_SPR + i, ex - 8, ey - 8 - dy, ENEMY_TILE, 1 << 14, 0);
+        draw_shadow(SHADOW_SPR + i, ex, ey, enemies[i].alt);
+        spr(ENEMY_SPR + i, ex - 8, ey - 8, ENEMY_TILE, 1 << 14, 0);
     }
     int v = score;   // 5-digit score, top-left
     for (int i = 4; i >= 0; i--) {

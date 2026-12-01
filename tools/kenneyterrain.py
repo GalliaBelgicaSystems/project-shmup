@@ -40,16 +40,37 @@ def main():
     sheet = Image.open(SHEET).convert("RGB")
     assert sheet.size == (12 * TS, 10 * TS), sheet.size
 
-    # (name, tile image or (base, rotation)) in fixed id order
+    def mirror(im):
+        return im.transpose(Image.FLIP_LEFT_RIGHT)
+
+    def synth_water():
+        # deep-water flat in Kenney hues (sampled from the pond tiles):
+        # mid-blue base with lighter + darker speckles
+        from PIL import Image as I
+        im = I.new("RGB", (TS, TS), (17, 165, 212))
+        px = im.load()
+        for y in range(TS):
+            for x in range(TS):
+                v = (x * 13 + y * 7) & 255
+                if v < 26:
+                    px[x, y] = (44, 197, 246)
+                elif v < 36:
+                    px[x, y] = (10, 120, 160)
+        return im
+
+    water_flat = synth_water()
+
+    # (name, tile image) in fixed id order; verified clean flats only
+    # (mirror variants give subtle variety without contrast risk)
     flats = [
-        ("GRASS_0", tile(sheet, 2, 3)),
-        ("GRASS_1", tile(sheet, 1, 3)),
-        ("GRASS_2", tile(sheet, 3, 3)),
+        ("GRASS_0", tile(sheet, 2, 9)),
+        ("GRASS_1", tile(sheet, 3, 3)),
         ("SAND_0", tile(sheet, 5, 5)),
-        ("SAND_1", tile(sheet, 5, 3)),
-        ("WATER", tile(sheet, 5, 7)),
-        ("DIRT_0", tile(sheet, 9, 4)),
-        ("DIRT_1", tile(sheet, 1, 6)),
+        ("SAND_1", mirror(tile(sheet, 5, 5))),
+        ("WATER_0", water_flat),
+        ("WATER_1", mirror(water_flat)),
+        ("DIRT_0", tile(sheet, 8, 9)),
+        ("DIRT_1", tile(sheet, 9, 9)),
         ("TREE_0", tile(sheet, 7, 5)),
         ("TREE_1", tile(sheet, 0, 4)),
         ("SAND_BLOB", tile(sheet, 4, 3)),
@@ -79,10 +100,11 @@ def main():
                     px[x, y] = (min(255, r + 56), min(255, g + 56), min(255, b + 56))
         return out
 
-    shallow_srcs = ["WATER"] + [f"WSHORE_{s}" for s, _ in rots]
+    shallow_srcs = ["WATER_0", "WATER_1"] + [f"WSHORE_{s}" for s, _ in rots]
     by_name = dict(kenney)
     for n in shallow_srcs:
-        kenney.append((f"SHALLOW_{n}", lighten(by_name[n])))
+        kenney.append(("SHALLOW_" + n, lighten(by_name[n])))
+    # SHALLOW_WATER_0/1 are the two shallow flats; SHALLOW_WSHORE_* the rims
 
     names = [n for n, _ in kenney]
 

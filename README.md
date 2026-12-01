@@ -11,14 +11,15 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 
 - Left / Right: turn (hold)
 - Double-tap Left / Right: instant 180 flip to get back behind your tail
-- A: thrusters (up to ~1.8x speed)
 - B: fire (hold for autofire)
+- A: nothing (unbound for now)
 - START: restart after game over
 
-Up to 3 red drones chase you, hanging back behind your tail and firing
-straight red bolts (faster than cruise, slower than full thrusters, so
-dodge sideways or outrun them). Touching a drone is harmless — only bolts
-hurt. +100 per kill, 3 lives, score top-left, lives top-right.
+The jet flies flat out at all times. Up to 3 red drones chase you, hanging
+back behind your tail and firing straight red bolts — faster than you, so
+dodge by turning (a double-tap 180 puts you behind them). Touching a drone
+is harmless — only bolts hurt. +100 per kill, 3 lives, score top-left,
+lives top-right.
 
 ## Build
 
@@ -66,8 +67,8 @@ docker run --rm -v "$PWD":/work -w /work devkitpro/devkitarm make
   `include/game_sprites.h`, `source/game_sprites.c`;
   shared 15-colour OBJ palette; run from repo root after changing art)
 - `tools/kenneyterrain.py` — converts Kenney terrain to an autotile set
-  (`include/world_tiles.h`, `source/world_tiles.c`: 29 Kenney tiles as
-  2x2 GBA-tile groups, 19-colour shared BG palette; run from repo root
+  (`include/world_tiles.h`, `source/world_tiles.c`: 30 Kenney tiles as
+  2x2 GBA-tile groups, 21-colour shared BG palette; run from repo root
   after changing art)
 - `flake.nix` — toolchain: `gcc-arm-embedded`, custom `gbafix` (gba-tools 1.2.0),
   `gba-toolchain` (devkitarm-crtls specs + linker script + crt0), `mgba`/`sameboy`

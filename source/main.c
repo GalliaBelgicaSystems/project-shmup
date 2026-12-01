@@ -2,8 +2,7 @@
 //   terrain = Mode 2 affine background (hardware rotates/scrolls it)
 //   jet     = affine sprite (hardware rotates it)
 // Maths is 8.8 fixed point; angles are 16-bit (65536 = one turn), yaw grows clockwise.
-// Controls: left/right turn, A thrusters, B fire.
-// Double-tap left/right: instant 180 flip to get back behind your tail.
+// Controls: left/right turn, double-tap for a 180 flip, B fire, A unused.
 #include "gba.h"
 #include "game.h"
 #include "sin_lut.h"
@@ -16,6 +15,7 @@
 
 // flight tuning (scene.ts defaults, converted to per-frame fixed point at 60 fps)
 #define SPEED      (393 / WORLD_SCALE)   // 92 web px/s as 8.8 px per frame, halved with the half-scale world
+#define FULL_SPEED (SPEED + (SPEED * 4 / 5))  // the jet always flies flat out; A is unbound
 #define MAX_RATE   217    // agility 1.25 rad/s, in angle units per frame
 #define CAM_NUM    3      // cameraFollow 0.6 = 3/5
 #define CAM_DEN    5
@@ -71,7 +71,7 @@ static void sprite_init(void) {
 // ── state
 static s32 px, py;          // jet position in the 1024 px world, 8.8
 static s32 yaw, camYaw;     // unbounded; only the low 16 bits matter for sin/cos
-static s32 yawRate, boost;  // boost 0..256
+static s32 yawRate;           // turn smoothing (no throttle: full speed always)
 static u16 prevK;           // previous frame keys, for double-tap edges
 static int tapDir, tapFrame, uiFrame;   // snap-turn double-tap state
 
@@ -98,11 +98,9 @@ static void update(void) {
 
     yawRate += (turn * MAX_RATE - yawRate) / 24;
     yaw += yawRate;
-    boost += (((k & KEY_A) ? 256 : 0) - boost) / 8;
 
-    s32 speed = SPEED + (SPEED * 4 / 5) * boost / 256;      // up to 1.8x
-    px = (px + ((isin(yaw) * speed) >> 8)) & ((WORLD_PX << 8) - 1);
-    py = (py - ((icos(yaw) * speed) >> 8)) & ((WORLD_PX << 8) - 1);
+    px = (px + ((isin(yaw) * FULL_SPEED) >> 8)) & ((WORLD_PX << 8) - 1);
+    py = (py - ((icos(yaw) * FULL_SPEED) >> 8)) & ((WORLD_PX << 8) - 1);
 
     // camera turns part of the way with the jet, a beat late
     camYaw += (yaw * CAM_NUM / CAM_DEN - camYaw) / 38;
@@ -157,7 +155,7 @@ int main(void) {
 #else
             px = py = (WORLD_PX / 2) << 8;
 #endif
-            yaw = camYaw = yawRate = boost = 0;
+            yaw = camYaw = yawRate = 0;
         }
         vsync();
         apply();

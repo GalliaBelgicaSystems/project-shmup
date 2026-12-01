@@ -7,10 +7,10 @@
 
 #define T_GRASS_0 0
 #define T_GRASS_1 1
-#define T_GRASS_2 2
-#define T_SAND_0 3
-#define T_SAND_1 4
-#define T_WATER 5
+#define T_SAND_0 2
+#define T_SAND_1 3
+#define T_WATER_0 4
+#define T_WATER_1 5
 #define T_DIRT_0 6
 #define T_DIRT_1 7
 #define T_TREE_0 8
@@ -29,12 +29,13 @@
 #define T_RGRASS_E 21
 #define T_RGRASS_S 22
 #define T_RGRASS_W 23
-#define T_SHALLOW_WATER 24
-#define T_SHALLOW_WSHORE_N 25
-#define T_SHALLOW_WSHORE_E 26
-#define T_SHALLOW_WSHORE_S 27
-#define T_SHALLOW_WSHORE_W 28
-#define WORLD_TSET_NTILES 116
-#define WORLD_TPAL_N 19
+#define T_SHALLOW_WATER_0 24
+#define T_SHALLOW_WATER_1 25
+#define T_SHALLOW_WSHORE_N 26
+#define T_SHALLOW_WSHORE_E 27
+#define T_SHALLOW_WSHORE_S 28
+#define T_SHALLOW_WSHORE_W 29
+#define WORLD_TSET_NTILES 120
+#define WORLD_TPAL_N 21
 extern const u16 WORLD_TPAL[WORLD_TPAL_N];
 extern const u16 WORLD_TSET[WORLD_TSET_NTILES * 32];

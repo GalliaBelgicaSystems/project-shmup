@@ -79,10 +79,8 @@ static int pick(int x, int y) {
     int m = at(x, y);
     if (m == M_TREES)
         return ((x * 5 + y * 11) & 1) ? T_TREE_0 : T_TREE_1;
-    if (m == M_GRASS) {
-        int v = (x * 5 + y * 11) % 3;
-        return v == 0 ? T_GRASS_0 : v == 1 ? T_GRASS_1 : T_GRASS_2;
-    }
+    if (m == M_GRASS)
+        return ((x * 5 + y * 11) & 1) ? T_GRASS_0 : T_GRASS_1;
     int nn = eff(at(x, y - 1)), ne = eff(at(x + 1, y));
     int ns = eff(at(x, y + 1)), nw = eff(at(x - 1, y));
     if (m == M_DEEP || m == M_SHALLOW) {
@@ -97,7 +95,9 @@ static int pick(int x, int y) {
         if (mask == 2) return sh ? T_WSHORE_E : T_SHALLOW_WSHORE_E;
         if (mask == 4) return sh ? T_WSHORE_S : T_SHALLOW_WSHORE_S;
         if (mask == 8) return sh ? T_WSHORE_W : T_SHALLOW_WSHORE_W;
-        return sh ? T_WATER : T_SHALLOW_WATER;
+        if (sh)
+            return ((x * 5 + y * 11) & 1) ? T_WATER_1 : T_WATER_0;
+        return ((x * 5 + y * 11) & 1) ? T_SHALLOW_WATER_1 : T_SHALLOW_WATER_0;
     }
     // sand / rock rim toward grass only (water draws its own shore)
     int want = M_GRASS, is_sand = (m == M_SAND);
@@ -106,9 +106,11 @@ static int pick(int x, int y) {
     if (ne == want) mask |= 2;
     if (ns == want) mask |= 4;
     if (nw == want) mask |= 8;
-    if (mask == 0)
-        return is_sand ? (((x * 5 + y * 11) & 1) ? T_SAND_0 : T_SAND_1)
-                       : (((x * 5 + y * 11) & 1) ? T_DIRT_0 : T_DIRT_1);
+    if (mask == 0) {
+        if (is_sand)
+            return ((x * 5 + y * 11) & 1) ? T_SAND_0 : T_SAND_1;
+        return ((x * 5 + y * 11) & 1) ? T_DIRT_0 : T_DIRT_1;
+    }
     if (mask == 15)
         return is_sand ? T_SAND_BLOB : T_DIRT_BLOB;
     if (mask == 1) return is_sand ? T_GSAND_N : T_RGRASS_N;

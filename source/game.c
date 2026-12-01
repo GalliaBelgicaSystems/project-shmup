@@ -34,14 +34,16 @@
 #define BULLET_SPEED 1100    // subpixels/frame (~4.3 px)
 #define BULLET_LIFE 75
 #define FIRE_COOL 12
-#define ENEMY_SPEED 500      // base subpixels/frame (~2 px): outruns cruise, not boost
+#define ENEMY_SPEED 800      // base subpixels/frame: faster than the jet, so the
+                             // pack keeps up and hangs on your tail (dodge by turning)
 #define REAIM_EVERY 40       // frames between homing corrections (staggered)
 #define SPAWN_EVERY 80       // frames
 #define SPAWN_CAP 3          // max live enemies
 #define SPAWN_DIST (220 * 256)
 #define TRAIL_DIST (120 * 256)   // enemies hold this far behind the jet, not on top of it
-#define EBULLET_SPEED 650    // straight shots: outrun cruise, not thrusters
-#define EBULLET_LIFE 150
+#define EBULLET_SPEED 900    // straight shots: faster than the jet, so trailing
+                             // fire connects; dodge by turning, not by outrunning
+#define EBULLET_LIFE 170
 #define KILL_SCORE 100
 
 static struct { s32 x, y, vx, vy; int life, active; } bullets[MAX_BULLETS];

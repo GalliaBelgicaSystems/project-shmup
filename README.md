@@ -21,12 +21,12 @@ nix develop
 make
 ```
 
-Output: `jet.gba` (+ `jet.elf`). Both are tracked in git.
+Output: `build/jet.gba` (+ `build/jet.elf`). Both are tracked in git.
 
 Other targets:
 
 ```sh
-make run    # mgba jet.gba
+make run    # mgba build/jet.gba
 make clean  # rm -rf build jet.elf jet.gba
 python3 tools/gen_sin.py  # regenerate include/sin_lut.h
 ```

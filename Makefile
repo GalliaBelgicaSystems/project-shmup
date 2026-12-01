@@ -1,6 +1,6 @@
 # Build with devkitARM (provides gba.specs, crt0 and gbafix).
 #   docker run --rm -v "$PWD":/work -w /work devkitpro/devkitarm make
-TARGET  := jet
+TARGET  := build/jet
 CC      := arm-none-eabi-gcc
 OBJCOPY := arm-none-eabi-objcopy
 SRC     := $(wildcard source/*.c)
@@ -16,7 +16,7 @@ $(TARGET).gba: $(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
 	-gbafix $@
 
-$(TARGET).elf: $(OBJ)
+$(TARGET).elf: $(OBJ) | build
 	$(CC) $(LDFLAGS) $^ -o $@
 
 build/%.o: source/%.c $(HDR) | build
@@ -29,6 +29,6 @@ run: $(TARGET).gba
 	mgba $(TARGET).gba
 
 clean:
-	rm -rf build $(TARGET).elf $(TARGET).gba
+	rm -rf build
 
 .PHONY: all run clean

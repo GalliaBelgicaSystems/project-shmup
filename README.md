@@ -9,13 +9,16 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 
 ## Controls
 
-- Left / Right: turn (hold); double-tap either for an instant 180 flip
-- Up / Down: climb / dive (camera zooms out / in with altitude)
+- Dpad: strafe-move the plane (8-way, helicopter/tank style, centred on screen)
+- L / R: rotate left / right (aims the plane and bullet direction)
+- A + Up / Down: climb / dive (camera zooms out / in with altitude)
 - B: fire (hold for autofire)
-- A: nothing (unbound for now)
+- SELECT: cycle weapon (straight bolts / 3-way spread; top-centre icons show it: 1 = straight, 3 = spread)
 - START: restart after game over
 
-The jet flies flat out at all times. Up to 3 red drones circle around you,
+The jet is centred on screen. Dpad strafes it around like a helicopter/tank,
+// L/R rotate the airframe (and bullet direction), A+Up/Down changes altitude,
+// B fires, SELECT cycles straight/spread. Up to 3 red drones orbit around you,
 regularly crossing in front, and fire straight red bolts — faster than you,
 so dodge by turning (a double-tap 180 puts you behind them) or by changing
 altitude: bolts only connect near your height, so climb or dive away from

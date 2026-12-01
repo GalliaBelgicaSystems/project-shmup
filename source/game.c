@@ -1,4 +1,4 @@
-// Shooter layer on the flight demo: bullets, orbiting enemies, altitude-gated hits, HUD.
+// Shooter layer on the flight demo: bullets (straight/spread via SELECT), orbiting enemies, altitude-gated hits, HUD.
 // Positions are 8.8 fixed-point in the wrapping 1024x1024 world.
 //
 // OAM layout (all built in shadow oam_buf during HDraw, DMA3-copied in VBlank):
@@ -12,6 +12,7 @@
 //   61     : altitude marker (8x8, prio 0)
 //   62..69 : enemy shadows (16x16 or 8x8, palbank 2 dark, prio 2)
 //   70     : player shadow (16x16 or 8x8, palbank 2 dark, prio 2)
+//   71..73 : weapon indicator (8x8 bullet icons, palbank 0, prio 0): 1 icon = straight, 3 = spread
 //
 // OBJ tiles 16..42 and palette slots 5..8, 15 belong to this module;
 // jet art keeps tiles 0..15 and palette slots 0..4.
@@ -49,7 +50,8 @@
 #define MARK_SPR           61   // altitude marker
 #define SHADOW_SPR         62   // 8 enemy shadows
 #define PLAYER_SHADOW_SPR  70
-#define OAM_USED_COUNT     72   // padded to multiple of 4 (covers sprites 0..70)
+#define WEAPON_SPR         71   // 3 bullet icons showing current weapon
+#define OAM_USED_COUNT     76   // padded to multiple of 4 (covers sprites 0..73)
 
 // ── Gameplay tuning
 #define ALT_HIT_WINDOW     48   // altitude delta threshold for bullet hits
@@ -110,6 +112,8 @@ static int score_dirty;
 static int health_dirty;
 static u32 frame;
 static u32 rng = 0x12345678u;
+static int weapon;          // WEAPON_STRAIGHT / WEAPON_SPREAD
+static u16 prev_keys;       // for SELECT edge detection (weapon cycle)
 
 // ── Fast PRNG (zero division)
 static inline u32 next_rand(void) {
@@ -234,6 +238,8 @@ static void clear_field(void) {
     spawn_timer = SPAWN_EVERY;
     score_dirty = 1;
     health_dirty = 1;
+    weapon = WEAPON_STRAIGHT;
+    prev_keys = 0;
 }
 
 void game_init(void) {
@@ -307,8 +313,7 @@ int game_is_over(void) {
 }
 
 // ── Per-frame simulation helpers (inlined into IWRAM ARM game_update)
-static inline void fire_player_bullet(s32 px, s32 py, s32 yaw, int palt) {
-    if (active_bullets >= MAX_BULLETS) return;
+static inline void fire_one_bullet(s32 px, s32 py, s32 yaw, int palt) {
     for (int i = 0; i < MAX_BULLETS; i++) {
         if (bullets[i].life) continue;
         s32 s = isin(yaw);
@@ -322,6 +327,22 @@ static inline void fire_player_bullet(s32 px, s32 py, s32 yaw, int palt) {
         active_bullets++;
         return;
     }
+}
+
+static inline void fire_player_bullet(s32 px, s32 py, s32 yaw, int palt) {
+    if (active_bullets >= MAX_BULLETS) return;
+    fire_one_bullet(px, py, yaw, palt);
+}
+
+#define SPREAD_DELTA 2048  // ~11.25 deg fan per side
+
+static inline void fire_player_spread(s32 px, s32 py, s32 yaw, int palt) {
+    if (active_bullets >= MAX_BULLETS) return;
+    fire_one_bullet(px, py, yaw, palt);
+    if (active_bullets >= MAX_BULLETS) return;
+    fire_one_bullet(px, py, yaw - SPREAD_DELTA, palt);
+    if (active_bullets >= MAX_BULLETS) return;
+    fire_one_bullet(px, py, yaw + SPREAD_DELTA, palt);
 }
 
 static inline void aim_enemy_at(Enemy *e, s32 tx, s32 ty) {
@@ -497,19 +518,32 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
             clear_field();
             frame = 0;
             rng = 0x12345678u;
+            prev_keys = keys;
             return 1;
         }
+        prev_keys = keys;
         return 0;
+    }
+    // SELECT cycles weapon on press edge.
+    if ((keys & KEY_SELECT) && !(prev_keys & KEY_SELECT)) {
+        weapon++;
+        if (weapon >= WEAPON_COUNT) weapon = WEAPON_STRAIGHT;
     }
     if (cool) cool--;
 #ifdef AUTOFIRE
     if (!cool) {
-        fire_player_bullet(p->px, p->py, p->yaw, p->alt);
+        if (weapon == WEAPON_SPREAD)
+            fire_player_spread(p->px, p->py, p->yaw, p->alt);
+        else
+            fire_player_bullet(p->px, p->py, p->yaw, p->alt);
         cool = FIRE_COOL;
     }
 #else
     if ((keys & KEY_B) && !cool) {
-        fire_player_bullet(p->px, p->py, p->yaw, p->alt);
+        if (weapon == WEAPON_SPREAD)
+            fire_player_spread(p->px, p->py, p->yaw, p->alt);
+        else
+            fire_player_bullet(p->px, p->py, p->yaw, p->alt);
         cool = FIRE_COOL;
     }
 #endif
@@ -517,6 +551,7 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
     step_entities(p->px, p->py, p->alt);
     check_collisions(p->px, p->py, p->alt);
     if (invuln) invuln--;
+    prev_keys = keys;
     return 0;
 }
 
@@ -646,6 +681,17 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     // HUD updates (only reformat digits when dirty).
     if (score_dirty)  update_score_hud();
     if (health_dirty) update_health_hud();
+
+    // Weapon indicator (top-centre): 1 bullet icon = straight, 3 = spread.
+    if (weapon == WEAPON_SPREAD) {
+        oam_set(WEAPON_SPR + 0, 108, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
+        oam_set(WEAPON_SPR + 1, 116, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
+        oam_set(WEAPON_SPR + 2, 124, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
+    } else {
+        oam_set(WEAPON_SPR + 0, 116, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
+        oam_buf[WEAPON_SPR + 1].attr0 = ATTR0_HIDE;
+        oam_buf[WEAPON_SPR + 2].attr0 = ATTR0_HIDE;
+    }
 
     int my = 140 - ((p->alt * 112) >> 8);
     oam_buf[MARK_SPR].attr0 = (u16)((u32)my & ATTR0_Y_MASK);

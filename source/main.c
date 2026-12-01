@@ -1,8 +1,8 @@
-// Fighter jet, GBA edition: overhead view.
-//   terrain = Mode 2 affine background (hardware rotates/scrolls/zooms it)
-//   jet     = affine sprite (hardware rotates it)
+// Overhead helicopter/tank-style controls, GBA edition:
+//   terrain = Mode 2 affine background (hardware scrolls/zooms it, north-up)
+//   jet     = affine sprite (hardware-rotates it with L/R)
 // Maths is 8.8 fixed-point; angles are 16-bit (65536 = one turn), yaw grows clockwise.
-// Controls: left/right turn (double-tap for 180 flip), up/down climb/dive, B fire, START restart.
+// Controls: dpad strafe-move, L/R rotate, A+UP/DOWN climb/dive, B fire, SELECT weapon.
 #include "gba.h"
 #include "game.h"
 #include "math_fp.h"
@@ -16,10 +16,8 @@
 // Flight tuning (per-frame fixed point at 60 fps)
 #define SPEED           (393 / WORLD_SCALE)
 #define FULL_SPEED      (SPEED + (SPEED * 4 / 5))
-#define MAX_RATE        720          // snappy fighter-jet turn rate (~240 deg/s, ~40 px turn radius)
-#define YAW_SMOOTH_FP8  72           // ~28%/frame (~50 ms bite & stop: nervous, responsive feel)
-#define CAM_SMOOTH_FP8  24           // ~9.4%/frame (~170 ms camera follow so view tracks fast banks)
-#define DOUBLE_TAP_WIN  20u          // frames for double-tap 180 flip
+#define MAX_RATE        720          // snappy turn rate (~240 deg/s)
+#define YAW_SMOOTH_FP8  72           // ~28%/frame smoothing on shoulder rotation
 
 typedef struct {
     s16 pa, pb, pc, pd;
@@ -89,7 +87,7 @@ static void sprite_init(void) {
 #endif
 }
 
-static void player_reset(PlayerState *p, u16 keys) {
+static void player_reset(PlayerState *p) {
 #ifdef WORLD_SPAWN_X
     p->px = WORLD_SPAWN_X << 8;
     p->py = WORLD_SPAWN_Y << 8;
@@ -101,36 +99,21 @@ static void player_reset(PlayerState *p, u16 keys) {
     p->cam_yaw = 0;
     p->yaw_rate_fp = 0;
     p->alt = 0;
-    p->prev_keys = keys;
-    p->tap_dir = 0;
-    p->tap_frame = 0;
-    p->ui_frame = 0;
 }
 
 static void player_update(PlayerState *p, u16 keys) {
-    int turn = ((keys & KEY_RIGHT) ? 1 : 0) - ((keys & KEY_LEFT) ? 1 : 0);
-    p->ui_frame++;
+    // Shoulders rotate the airframe (tank/helicopter style); dpad translates it.
+    int turn = ((keys & KEY_R) ? 1 : 0) - ((keys & KEY_L) ? 1 : 0);
 
-    if ((keys & KEY_UP) && !(keys & KEY_DOWN)) {
-        p->alt += 2;
-        if (p->alt > ALT_MAX) p->alt = ALT_MAX;
-    } else if ((keys & KEY_DOWN) && !(keys & KEY_UP)) {
-        p->alt -= 2;
-        if (p->alt < 0) p->alt = 0;
-    }
-
-    // Double-tap left/right: instant 180 flip to get behind pursuers.
-    u16 pressed = (u16)(keys & ~p->prev_keys);
-    p->prev_keys = keys;
-    if (pressed & (KEY_RIGHT | KEY_LEFT)) {
-        s8 dir = (pressed & KEY_RIGHT) ? 1 : -1;
-        if (dir == p->tap_dir && (p->ui_frame - p->tap_frame) < DOUBLE_TAP_WIN) {
-            p->yaw += (s32)dir * 32768;
-            p->cam_yaw += (s32)dir * 32768;
-            p->tap_dir = 0;
-        } else {
-            p->tap_dir = dir;
-            p->tap_frame = p->ui_frame;
+    // Holding A repurposes UP/DOWN for altitude instead of vertical movement.
+    int alt_held = (keys & KEY_A) != 0;
+    if (alt_held) {
+        if ((keys & KEY_UP) && !(keys & KEY_DOWN)) {
+            p->alt += 2;
+            if (p->alt > ALT_MAX) p->alt = ALT_MAX;
+        } else if ((keys & KEY_DOWN) && !(keys & KEY_UP)) {
+            p->alt -= 2;
+            if (p->alt < 0) p->alt = 0;
         }
     }
 
@@ -139,21 +122,27 @@ static void player_update(PlayerState *p, u16 keys) {
     p->yaw_rate_fp = approach_fp8(p->yaw_rate_fp, target_rate_fp, YAW_SMOOTH_FP8);
     p->yaw += p->yaw_rate_fp >> 8;
 
-    p->px = wrap_world(p->px + ((isin(p->yaw) * FULL_SPEED) >> 8));
-    p->py = wrap_world(p->py - ((icos(p->yaw) * FULL_SPEED) >> 8));
-
-    // Camera follows 3/5 (0.6) of yaw with gentle lag; 19661/32768 = 0.600006.
-    s32 cam_target = ((p->yaw >> 5) * 19661) >> 10;
-    p->cam_yaw = approach_fp8(p->cam_yaw, cam_target, CAM_SMOOTH_FP8);
-
-    // Keep yaw bounded without a visual jump: 5 yaw turns == 3 camera turns.
-    if (p->yaw > 5 * 65536) {
-        p->yaw -= 5 * 65536;
-        p->cam_yaw -= 3 * 65536;
-    } else if (p->yaw < -5 * 65536) {
-        p->yaw += 5 * 65536;
-        p->cam_yaw += 3 * 65536;
+    // Keep yaw in [0, 65536) — transparent to isin/icos, avoids s32 overflow.
+    if (p->yaw >= 65536) {
+        p->yaw -= 65536;
+    } else if (p->yaw < 0) {
+        p->yaw += 65536;
     }
+
+    // Dpad strafes in screen/world space (camera is north-up, so they match).
+    // When A is held, UP/DOWN climb/dive instead of moving.
+    int mx = ((keys & KEY_RIGHT) ? 1 : 0) - ((keys & KEY_LEFT) ? 1 : 0);
+    int my = ((keys & KEY_DOWN) ? 1 : 0) - ((keys & KEY_UP) ? 1 : 0);
+    if (alt_held) my = 0;
+    if (mx != 0 || my != 0) {
+        s32 step = FULL_SPEED;
+        if (mx != 0 && my != 0) step = (step * 181) >> 8; // 1/sqrt(2) for diagonals
+        p->px = wrap_world(p->px + mx * step);
+        p->py = wrap_world(p->py + my * step);
+    }
+
+    // Camera stays north-up so L/R rotation is visible on the sprite.
+    p->cam_yaw = 0;
 }
 
 // Compute BG2 affine parameters during HDraw (anchored so player world pos lands on (JX, JY)).
@@ -196,7 +185,7 @@ int main(void) {
 
     PlayerState player;
     BgAffine bg;
-    player_reset(&player, gba_read_keys());
+    player_reset(&player);
 
     // Populate frame 0 cleanly before enabling the LCD.
     bg_prepare(&bg, &player);
@@ -213,7 +202,7 @@ int main(void) {
             player_update(&player, keys);
         }
         if (game_update(&player, keys)) {
-            player_reset(&player, keys);
+            player_reset(&player);
         }
 
         // Build all render state during HDraw (zero work left for VBlank).

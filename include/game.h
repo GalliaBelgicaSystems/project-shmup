@@ -1,9 +1,13 @@
 #pragma once
 #include "gba.h"
 
-#define JX      120       // jet anchor on screen (pixels)
-#define JY      108
+#define JX      120       // jet anchor on screen (pixels, true centre: 240/2, 160/2)
+#define JY      80
 #define ALT_MAX 255       // altitude range [0..ALT_MAX], 0 = ground
+
+#define WEAPON_STRAIGHT 0
+#define WEAPON_SPREAD   1
+#define WEAPON_COUNT    2
 
 static inline int alt_zoom(int alt) { return 256 + alt; }  // 8.8 fixed, 256 = 1x
 
@@ -11,13 +15,9 @@ typedef struct {
     s32 px;           // world X in 8.8 fixed-point [0, WORLD_PX << 8)
     s32 py;           // world Y in 8.8 fixed-point [0, WORLD_PX << 8)
     s32 yaw;          // jet heading (65536 = full turn, clockwise)
-    s32 cam_yaw;      // lagged camera heading
+    s32 cam_yaw;      // camera heading (locked to 0 = north-up for tank/heli controls)
     s32 yaw_rate_fp;  // smoothed turn rate in 8-bit sub-precision (rate << 8)
     int alt;          // altitude [0..ALT_MAX]
-    u16 prev_keys;    // previous frame's key bitmask (double-tap edge detection)
-    s8  tap_dir;      // pending double-tap direction (-1, 0, +1)
-    u32 tap_frame;    // frame timestamp of first tap
-    u32 ui_frame;     // monotonic frame counter
 } PlayerState;
 
 // Shooter layer: bullets (B), orbiting enemies, altitude-gated hits, HUD, game over.

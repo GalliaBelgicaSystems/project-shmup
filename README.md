@@ -61,19 +61,28 @@ docker run --rm -v "$PWD":/work -w /work devkitpro/devkitarm make
 - `include/` — `gba.h` registers, `world.h`, `sin_lut.h`
 - `assets/kenney/` — ship/tile PNGs + `License.txt` (CC0, see Art below)
 - `tools/gen_sin.py` — generates the sine table
-- `tools/kenney2gba.py` — converts Kenney art to `include/jet_sprite.h`,
-  `source/jet_sprite.c`, `include/game_sprites.h`, `source/game_sprites.c`
-  (shared 15-colour OBJ palette; run from repo root after changing art)
+- `tools/kenney2gba.py` — converts Kenney ships to sprites
+  (`include/jet_sprite.h`, `source/jet_sprite.c`,
+  `include/game_sprites.h`, `source/game_sprites.c`;
+  shared 15-colour OBJ palette; run from repo root after changing art)
+- `tools/kenneyterrain.py` — converts Kenney terrain to an autotile set
+  (`include/world_tiles.h`, `source/world_tiles.c`: 29 Kenney tiles as
+  2x2 GBA-tile groups, 19-colour shared BG palette; run from repo root
+  after changing art)
 - `flake.nix` — toolchain: `gcc-arm-embedded`, custom `gbafix` (gba-tools 1.2.0),
   `gba-toolchain` (devkitarm-crtls specs + linker script + crt0), `mgba`/`sameboy`
 
 ## Art
 
-Ships, bullets: [Kenney Pixel Shmup](https://kenney.nl/assets/pixel-shmup)
+Ships, bullets and terrain: [Kenney Pixel Shmup](https://kenney.nl/assets/pixel-shmup)
 (CC0 — free to use, no permission needed; `assets/kenney/License.txt`).
 Player = blue jet, enemies = red jets, bullets = yellow bolts, all sharing
-one 15-colour sprite palette built by `tools/kenney2gba.py`. Terrain,
-digits and life pips are still procedural placeholders.
+one 15-colour sprite palette built by `tools/kenney2gba.py`. The ground is a
+procedural Kenney autotile built by `tools/kenneyterrain.py`: value-noise
+materials on a 64x64 logical grid of 16px cells, with edge tiles picked per
+side toward lower-priority neighbours (water draws shores, sand and dirt
+draw grass intrusions, trees sit on grass). No snow in the set — dropped.
+Digits and life pips are still procedural.
 
 ## Missing data (not in this repo)
 

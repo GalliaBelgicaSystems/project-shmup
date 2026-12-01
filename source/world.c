@@ -10,15 +10,21 @@ void world_init(u32 seed) {
     for (int i = 0; i < WORLD_TILES * WORLD_TILES / 2; i++) map[i] = WORLD_MAP[i];
 }
 
-#else  // placeholder terrain
+#else  // Kenney procedural path: tileset + palette generated, map from noise
 
-// tile ids = materials: 0 deep, 1 shallow, 2 sand, 3 grass, 4 trees, 5 rock, 6 snow
-#define NTILES 7
+#include "world_tiles.h"
 
-static const u8 MAT_RGB[NTILES][3] = {  // 8-bit, taken from MAT_TOP in scene.ts
-    {36, 104, 180}, {66, 160, 216}, {238, 220, 164}, {96, 178, 52},
-    {42, 122, 54},  {146, 140, 134}, {246, 250, 255},
-};
+// logical autotile grid: 64x64 cells of 16px (map stays 128x128 bytes,
+// each Kenney tile occupying a 2x2 block of GBA tiles)
+#define LCELLS 64
+
+// materials (snow dropped: no snow in the Kenney set, rock takes its share)
+#define M_DEEP 0
+#define M_SHALLOW 1
+#define M_SAND 2
+#define M_GRASS 3
+#define M_TREES 4
+#define M_ROCK 5
 
 static u32 hash(u32 x, u32 y, u32 seed) {
     u32 h = x * 374761393u + y * 668265263u + seed * 2246822519u;
@@ -30,9 +36,9 @@ static int lattice(int x, int y, int cells, u32 seed) {
 }
 static int smooth(int f) { return (f * f * (768 - 2 * f)) >> 16; }  // f, result: 0..256
 
-// tileable value noise, 0..255; `cell` (power of two) is the lattice spacing in tiles
+// tileable value noise, 0..255; `cell` (power of two) is the lattice spacing in logical cells
 static int vnoise(int x, int y, int cell, u32 seed) {
-    int cells = WORLD_TILES / cell;
+    int cells = LCELLS / cell;
     int x0 = x / cell, y0 = y / cell;
     int sx = smooth((x % cell) * 256 / cell);
     int sy = smooth((y % cell) * 256 / cell);
@@ -43,40 +49,93 @@ static int vnoise(int x, int y, int cell, u32 seed) {
     return top + (((bot - top) * sy) >> 8);
 }
 
+static u8 field[LCELLS * LCELLS];
+
 static u8 tile_at(int x, int y, u32 seed) {
-    int h = (4 * vnoise(x, y, 32, seed) + 2 * vnoise(x, y, 16, seed + 1) + vnoise(x, y, 8, seed + 2)) / 7;
-    if (h < 100) return 0;
-    if (h < 116) return 1;
-    if (h < 122) return 2;
-    if (h < 150) return 3;
-    if (h < 168) return 4;
-    if (h < 185) return 5;
-    return 6;
+    // features at 256/128/64 px, same as before (cells are 16px now)
+    int h = (4 * vnoise(x, y, 16, seed) + 2 * vnoise(x, y, 8, seed + 1) + vnoise(x, y, 4, seed + 2)) / 7;
+    if (h < 96) return M_DEEP;
+    if (h < 114) return M_SHALLOW;
+    if (h < 130) return M_SAND;
+    if (h < 172) return M_GRASS;
+    if (h < 192) return M_TREES;
+    return M_ROCK;
+}
+
+// trees render as tree art on grass, so neighbours see grass through them
+static int eff(int m) { return m == M_TREES ? M_GRASS : m; }
+
+static int at(int x, int y) {
+    return field[((y + LCELLS) & (LCELLS - 1)) * LCELLS + ((x + LCELLS) & (LCELLS - 1))];
+}
+
+// pick a Kenney tile for logical cell (x, y). Borders are drawn by the
+// cell itself as neighbour intrusions; each terrain only rims toward
+// lower-priority neighbours, so shared edges never double-draw:
+//   water -> sand, sand -> grass, dirt -> grass; grass/trees draw no rims
+// mask bits: N=1, E=2, S=4, W=8. Multi-side masks fall back to the first
+// straight edge (checkerboard noise is rare; regions are blobby).
+static int pick(int x, int y) {
+    int m = at(x, y);
+    if (m == M_TREES)
+        return ((x * 5 + y * 11) & 1) ? T_TREE_0 : T_TREE_1;
+    if (m == M_GRASS) {
+        int v = (x * 5 + y * 11) % 3;
+        return v == 0 ? T_GRASS_0 : v == 1 ? T_GRASS_1 : T_GRASS_2;
+    }
+    int nn = eff(at(x, y - 1)), ne = eff(at(x + 1, y));
+    int ns = eff(at(x, y + 1)), nw = eff(at(x - 1, y));
+    if (m == M_DEEP || m == M_SHALLOW) {
+        // water rims toward any land
+        int mask = 0;
+        if (nn != M_DEEP && nn != M_SHALLOW) mask |= 1;
+        if (ne != M_DEEP && ne != M_SHALLOW) mask |= 2;
+        if (ns != M_DEEP && ns != M_SHALLOW) mask |= 4;
+        if (nw != M_DEEP && nw != M_SHALLOW) mask |= 8;
+        int sh = (m == M_DEEP);
+        if (mask == 1) return sh ? T_WSHORE_N : T_SHALLOW_WSHORE_N;
+        if (mask == 2) return sh ? T_WSHORE_E : T_SHALLOW_WSHORE_E;
+        if (mask == 4) return sh ? T_WSHORE_S : T_SHALLOW_WSHORE_S;
+        if (mask == 8) return sh ? T_WSHORE_W : T_SHALLOW_WSHORE_W;
+        return sh ? T_WATER : T_SHALLOW_WATER;
+    }
+    // sand / rock rim toward grass only (water draws its own shore)
+    int want = M_GRASS, is_sand = (m == M_SAND);
+    int mask = 0;
+    if (nn == want) mask |= 1;
+    if (ne == want) mask |= 2;
+    if (ns == want) mask |= 4;
+    if (nw == want) mask |= 8;
+    if (mask == 0)
+        return is_sand ? (((x * 5 + y * 11) & 1) ? T_SAND_0 : T_SAND_1)
+                       : (((x * 5 + y * 11) & 1) ? T_DIRT_0 : T_DIRT_1);
+    if (mask == 15)
+        return is_sand ? T_SAND_BLOB : T_DIRT_BLOB;
+    if (mask == 1) return is_sand ? T_GSAND_N : T_RGRASS_N;
+    if (mask == 2) return is_sand ? T_GSAND_E : T_RGRASS_E;
+    if (mask == 4) return is_sand ? T_GSAND_S : T_RGRASS_S;
+    if (mask == 8) return is_sand ? T_GSAND_W : T_RGRASS_W;
+    if (mask & 1) return is_sand ? T_GSAND_N : T_RGRASS_N;
+    if (mask & 2) return is_sand ? T_GSAND_E : T_RGRASS_E;
+    if (mask & 4) return is_sand ? T_GSAND_S : T_RGRASS_S;
+    return is_sand ? T_GSAND_W : T_RGRASS_W;
 }
 
 void world_init(u32 seed) {
-    // palette: entries 0..6 are the materials, 8..14 a slightly lighter variant
-    for (int m = 0; m < NTILES; m++) {
-        int c[3], l[3];
-        for (int i = 0; i < 3; i++) {
-            c[i] = MAT_RGB[m][i] >> 3;
-            l[i] = c[i] + 2 > 31 ? 31 : c[i] + 2;
+    for (int i = 0; i < WORLD_TPAL_N; i++) BG_PAL[i] = WORLD_TPAL[i];
+    for (int i = 0; i < WORLD_TSET_NTILES * 32; i++) VRAM[i] = WORLD_TSET[i];  // charblock 0
+    for (int y = 0; y < LCELLS; y++)
+        for (int x = 0; x < LCELLS; x++)
+            field[y * LCELLS + x] = tile_at(x, y, seed);
+    volatile u16 *map = VRAM + (8 * 0x800) / 2;  // screenblock 8, 1 byte per GBA tile
+    for (int y = 0; y < LCELLS; y++) {
+        for (int x = 0; x < LCELLS; x++) {
+            int base = pick(x, y) * 4;
+            int w0 = (2 * y) * (WORLD_TILES / 2) + x;
+            map[w0] = (u16)(base | ((base + 1) << 8));
+            map[w0 + WORLD_TILES / 2] = (u16)((base + 2) | ((base + 3) << 8));
         }
-        BG_PAL[m]     = RGB15(c[0], c[1], c[2]);
-        BG_PAL[m + 8] = RGB15(l[0], l[1], l[2]);
     }
-    // tiles (8 bpp, 64 bytes): flat colour, one lighter pixel so motion over open sea is visible
-    for (int t = 0; t < NTILES; t++) {
-        volatile u16 *tile = VRAM + t * 32;
-        for (int i = 0; i < 32; i++) tile[i] = (u16)(t | (t << 8));
-        tile[31] = (u16)(t | ((t + 8) << 8));
-    }
-    // map: affine maps use one byte per tile, so write two tiles per 16-bit store
-    volatile u16 *map = VRAM + (8 * 0x800) / 2;  // screenblock 8
-    for (int y = 0; y < WORLD_TILES; y++)
-        for (int x = 0; x < WORLD_TILES; x += 2)
-            map[y * (WORLD_TILES / 2) + x / 2] =
-                (u16)(tile_at(x, y, seed) | (tile_at(x + 1, y, seed) << 8));
 }
 
 #endif

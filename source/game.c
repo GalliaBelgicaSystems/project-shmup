@@ -14,9 +14,9 @@
 //   70     : player shadow (16x16 or 8x8, palbank 2 dark, prio 2)
 //   71..73 : weapon indicator (8x8 bullet icons, palbank 0, prio 0): 1 icon = straight, 3 = spread
 //   74..78 : heal pickups (blue P crate, 16x16, palbank 0, prio 1)
-//   79..83 : pickup arrows (8x8 affine groups 1..5, palbank 0, prio 0)
+//   79..83 : pickup arrows (16x16 affine groups 1..5, palbank 0, prio 0)
 //
-// OBJ tiles 16..47 and palette slots 5..11, 15 belong to this module;
+// OBJ tiles 16..50 and palette slots 5..11, 15 belong to this module;
 // jet art keeps tiles 0..15 and palette slots 0..4.
 #include "game.h"
 #include "math_fp.h"
@@ -54,14 +54,16 @@
 #define PLAYER_SHADOW_SPR  70
 #define WEAPON_SPR         71   // 3 bullet icons showing current weapon
 #define PICKUP_SPR         74   // 5 heal crates (16x16)
-#define ARROW_SPR          79   // 5 edge arrows (8x8 affine)
+#define ARROW_SPR          79   // 5 edge arrows (16x16 affine)
 #define OAM_USED_COUNT     84   // padded to multiple of 4 (covers sprites 0..83)
 
 #define MAX_PICKUPS        5
 #define PICKUP_TILE        43   // 16x16: tiles 43..46 (blue P crate, row3 col2)
-#define ARROW_TILE         47   // 8x8 pointer (row1 col4), points up at rest
+#define ARROW_TILE         47   // 16x16 pointer (row1 col4), points up at rest (tiles 47..50)
 #define HEAL_AMOUNT        25   // health per pickup, capped at 100
 #define PICKUP_RADIUS_SQ   (14 * 14)
+#define PICKUP_RESPAWN_FRAMES (20 * 60) // 20 seconds at 60 fps
+#define LEVEL_ENEMIES      15   // kills to clear a map (max 3 at once via SPAWN_CAP)
 
 #define ATTR0_AFFINE       (1u << 8)
 #define ATTR1_AFFINE(n)    ((u16)(((n) & 31u) << 9))
@@ -114,7 +116,11 @@ static Enemy   enemies[MAX_ENEMIES];
 static s32 pickup_x[MAX_PICKUPS];
 static s32 pickup_y[MAX_PICKUPS];
 static u8 pickup_active[MAX_PICKUPS];
+static u16 pickup_timer[MAX_PICKUPS];
 static int active_pickups;
+static int level;
+static int kills_this_level;
+static u32 world_seed;
 
 static u32 score;
 static int health;
@@ -210,26 +216,27 @@ static void build_pickup_tiles(void) {
             }
         }
     }
-    // Edge pointer 8x8 pointing up (tile 47): yellow arrow, dark outline.
-    for (int y = 0; y < 8; y++) {
-        for (int x = 0; x < 8; x++) {
+    // Edge pointer 16x16 pointing up (tiles 47..50): yellow arrow, dark outline.
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
             int col = 0;
-            int half = (y <= 4) ? (1 + (y >> 1)) : 1;
-            int cx = (x >= 4 - half && x <= 3 + half) ? 1 : 0;
-            int stem = (y >= 5 && x >= 3 && x <= 4) ? 1 : 0;
+            int half = (y <= 9) ? (1 + (y * 7) / 9) : 2;
+            int cx = (x >= 8 - half && x < 8 + half) ? 1 : 0;
+            int stem = (y >= 10 && x >= 6 && x < 10) ? 1 : 0;
             if (cx || stem) col = 5;
-            if (cx && (x == 4 - half || x == 3 + half)) col = 4;
-            if ((y == 0 && (x == 3 || x == 4))) col = 4;
-            if (y >= 5 && (x < 3 || x > 4)) col = 0;
-            if (y == 7 && (x == 3 || x == 4)) col = 4;
-            if (col) tile_plot(ARROW_TILE, x, y, col);
+            if (cx && (x == 8 - half || x == 8 + half - 1)) col = 4;
+            if (y == 0 && (x == 7 || x == 8)) col = 4;
+            if (y >= 10 && (x < 6 || x >= 10)) col = 0;
+            if (y == 15 && (x >= 6 && x < 10)) col = 4;
+            if (col) tile_plot16(ARROW_TILE, x, y, col);
         }
     }
-    tile_plot(ARROW_TILE, 3, 2, 15); // white highlight
+    tile_plot16(ARROW_TILE, 7, 4, 15); // white highlight
+    tile_plot16(ARROW_TILE, 7, 5, 15);
 }
 
 static void build_tiles(void) {
-    dma3_fill32(&OBJ_VRAM[16 * 16], 0, (32 * 16) / 2); // clear tiles 16..47
+    dma3_fill32(&OBJ_VRAM[16 * 16], 0, (35 * 16) / 2); // clear tiles 16..50
 #ifdef HAVE_GAME_ART
     dma3_copy16(&OBJ_VRAM[16 * 16], GAME_SPR_TILES, 256);
 #else
@@ -277,6 +284,42 @@ static void build_tiles(void) {
     build_pickup_tiles();
 }
 
+static void spawn_pickups(void);
+
+static void tint_level_palette(int lvl) {
+    // New palette per map: small per-channel shifts on BG slots 1..31, clamped.
+    int kind = lvl & 3;
+    int dr = 0, dg = 0, db = 0;
+    if (kind == 1) { dr = 4; dg = 1; db = -2; }
+    else if (kind == 2) { dr = -2; dg = 3; db = 1; }
+    else if (kind == 3) { dr = 2; dg = -2; db = 5; }
+    if (!dr && !dg && !db) return;
+    for (int i = 1; i < 32; i++) {
+        u16 c = BG_PAL[i];
+        int r = (c & 31) + dr;
+        int g = ((c >> 5) & 31) + dg;
+        int b = ((c >> 10) & 31) + db;
+        if (r < 0) r = 0; else if (r > 31) r = 31;
+        if (g < 0) g = 0; else if (g > 31) g = 31;
+        if (b < 0) b = 0; else if (b > 31) b = 31;
+        BG_PAL[i] = (u16)(r | (g << 5) | (b << 10));
+    }
+}
+
+static void advance_level(void) {
+    level++;
+    kills_this_level = 0;
+    world_seed = world_seed * 1664525u + 1013904223u;
+    world_init(world_seed);
+    tint_level_palette(level);
+    for (int i = 0; i < MAX_BULLETS; i++) bullets[i].life = 0;
+    for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
+    active_bullets = 0;
+    active_ebullets = 0;
+    spawn_pickups();
+    spawn_timer = SPAWN_EVERY;
+}
+
 static void spawn_pickups(void) {
     // 5 random world positions, full 18-bit wrap range, no respawn.
     for (int i = 0; i < MAX_PICKUPS; i++) {
@@ -287,11 +330,16 @@ static void spawn_pickups(void) {
         lo = (s32)(next_rand() & 0x3FFFu);
         pickup_y[i] = ((hi << 4) | (lo & 15)) & ((WORLD_PX << 8) - 1);
         pickup_active[i] = 1;
+        pickup_timer[i] = 0;
     }
     active_pickups = MAX_PICKUPS;
 }
 
 static void clear_field(void) {
+    level = 1;
+    kills_this_level = 0;
+    world_seed = 7u;
+    tint_level_palette(level);
     for (int i = 0; i < MAX_BULLETS; i++)  bullets[i].life = 0;
     for (int i = 0; i < MAX_ENEMIES; i++)  enemies[i].active = 0;
     for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
@@ -428,6 +476,7 @@ static inline void spawn_enemy(s32 px, s32 py) {
     if (--spawn_timer > 0) return;
     spawn_timer = SPAWN_EVERY;
     if (active_enemies >= SPAWN_CAP) return;
+    if (kills_this_level + active_enemies >= LEVEL_ENEMIES) return;
 
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (enemies[i].active) continue;
@@ -548,6 +597,7 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                     active_bullets--;
                     e->active = 0;
                     active_enemies--;
+                    kills_this_level++;
                     score += KILL_SCORE;
                     if (score > MAX_SCORE) score = MAX_SCORE;
                     score_dirty = 1;
@@ -632,11 +682,29 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
             if ((u32)(dy + 13) > 26u) continue;
             if (dx * dx + dy * dy < PICKUP_RADIUS_SQ) {
                 pickup_active[i] = 0;
+                pickup_timer[i] = PICKUP_RESPAWN_FRAMES;
                 active_pickups--;
                 health += HEAL_AMOUNT;
                 if (health > 100) health = 100;
                 health_dirty = 1;
             }
+        }
+    }
+    if (kills_this_level >= LEVEL_ENEMIES && active_enemies == 0) {
+        advance_level();
+    }
+    if (active_pickups < MAX_PICKUPS) {
+        for (int i = 0; i < MAX_PICKUPS; i++) {
+            if (pickup_active[i]) continue;
+            if (--pickup_timer[i] != 0) continue;
+            s32 hi = (s32)(next_rand() & 0x3FFFu);
+            s32 lo = (s32)(next_rand() & 0x3FFFu);
+            pickup_x[i] = ((hi << 4) | (lo & 15)) & ((WORLD_PX << 8) - 1);
+            hi = (s32)(next_rand() & 0x3FFFu);
+            lo = (s32)(next_rand() & 0x3FFFu);
+            pickup_y[i] = ((hi << 4) | (lo & 15)) & ((WORLD_PX << 8) - 1);
+            pickup_active[i] = 1;
+            active_pickups++;
         }
     }
     if (invuln) invuln--;
@@ -795,8 +863,8 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
             aff[1 + i].pb = s;
             aff[1 + i].pc = (s16)-s;
             aff[1 + i].pd = c;
-            oam_buf[ARROW_SPR + i].attr0 = (u16)(((u32)(cy - 4) & ATTR0_Y_MASK) | ATTR0_AFFINE);
-            oam_buf[ARROW_SPR + i].attr1 = (u16)(((u32)(cx - 4) & ATTR1_X_MASK) | ATTR1_SIZE_8 | ATTR1_AFFINE(1 + i));
+            oam_buf[ARROW_SPR + i].attr0 = (u16)(((u32)(cy - 8) & ATTR0_Y_MASK) | ATTR0_AFFINE);
+            oam_buf[ARROW_SPR + i].attr1 = (u16)(((u32)(cx - 8) & ATTR1_X_MASK) | ATTR1_SIZE_16 | ATTR1_AFFINE(1 + i));
             oam_buf[ARROW_SPR + i].attr2 = (u16)(ARROW_TILE | ATTR2_PRIO(0));
         }
     }

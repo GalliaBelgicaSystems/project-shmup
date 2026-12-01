@@ -1,11 +1,11 @@
 // Fighter jet, GBA edition: overhead view.
-//   terrain = Mode 2 affine background (hardware rotates/scrolls it)
+//   terrain = Mode 2 affine background (hardware rotates/scrolls/zooms it)
 //   jet     = affine sprite (hardware rotates it)
-// Maths is 8.8 fixed point; angles are 16-bit (65536 = one turn), yaw grows clockwise.
-// Controls: left/right turn, double-tap for a 180 flip, B fire, A unused.
+// Maths is 8.8 fixed-point; angles are 16-bit (65536 = one turn), yaw grows clockwise.
+// Controls: left/right turn (double-tap for 180 flip), up/down climb/dive, B fire, START restart.
 #include "gba.h"
 #include "game.h"
-#include "sin_lut.h"
+#include "math_fp.h"
 #include "world.h"
 
 #if __has_include("jet_sprite.h")
@@ -13,31 +13,53 @@
 #define HAVE_JET_ART 1
 #endif
 
-// flight tuning (scene.ts defaults, converted to per-frame fixed point at 60 fps)
-#define SPEED      (393 / WORLD_SCALE)   // 92 web px/s as 8.8 px per frame, halved with the half-scale world
-#define FULL_SPEED (SPEED + (SPEED * 4 / 5))  // the jet always flies flat out; A is unbound
-#define MAX_RATE   217    // agility 1.25 rad/s, in angle units per frame
-#define CAM_NUM    3      // cameraFollow 0.6 = 3/5
-#define CAM_DEN    5
+// Flight tuning (per-frame fixed point at 60 fps)
+#define SPEED           (393 / WORLD_SCALE)
+#define FULL_SPEED      (SPEED + (SPEED * 4 / 5))
+#define MAX_RATE        217          // turn rate cap (angle units/frame)
+#define YAW_SMOOTH_FP8  11           // ~1/23.3 per frame (matches original /24)
+#define CAM_SMOOTH_FP8  7            // ~1/36.6 per frame (matches original /38)
+#define DOUBLE_TAP_WIN  20u          // frames for double-tap 180 flip
 
-static inline s32 isin(s32 a) { return SIN_LUT[((u32)a >> 8) & 255]; }
-static inline s32 icos(s32 a) { return SIN_LUT[(((u32)a >> 8) + 64) & 255]; }
+typedef struct {
+    s16 pa, pb, pc, pd;
+    s32 x, y;
+} BgAffine;
+
+// Minimal zero-wait-state ARM VBlank IRQ handler (required by BIOS VBlankIntrWait).
+static IWRAM_CODE void irq_handler(void) {
+    u16 flags = REG_IF;
+    REG_IF = flags;
+    REG_IFBIOS |= flags;
+}
+
+static void gba_irq_init(void) {
+    REG_IME = 0;
+    REG_IRQ_HANDLER = (u32)irq_handler;
+    REG_DISPSTAT = DSTAT_VBL_IRQ;
+    REG_IE = IRQ_VBLANK;
+    REG_IME = 1;
+}
 
 #ifndef HAVE_JET_ART
-// ── placeholder jet art: 32x32 top-down nose-up design, sampled at half
-// resolution so the fallback matches the exported 16x16 footprint
 static int in_jet32(int x, int y) {
-    int dx = (2 * x - 31); if (dx < 0) dx = -dx;
+    int dx = 2 * x - 31;
+    if (dx < 0) dx = -dx;
     if (y < 3 || y > 29) return 0;
     int nose = y - 2 < 5 ? y - 2 : 5;
-    if (dx <= nose) return 1;                              // fuselage
-    return y >= 14 && y <= 26 && dx <= 5 + 2 * (y - 14);   // delta wing
+    if (dx <= nose) return 1;
+    return y >= 14 && y <= 26 && dx <= 5 + 2 * (y - 14);
 }
-static int jet_colour(int x, int y) {    // 0 clear, 1 body, 2 canopy, 3 tips, 4 outline
+
+static int jet_colour(int x, int y) {
     int X = x * 2, Y = y * 2;
     if (!in_jet32(X, Y)) return 0;
-    if (!in_jet32(X - 2, Y) || !in_jet32(X + 2, Y) || !in_jet32(X, Y - 2) || !in_jet32(X, Y + 2)) return 4;
-    int dx = (2 * X - 31); if (dx < 0) dx = -dx;
+    if (!in_jet32(X - 2, Y) || !in_jet32(X + 2, Y) ||
+        !in_jet32(X, Y - 2) || !in_jet32(X, Y + 2)) {
+        return 4;
+    }
+    int dx = 2 * X - 31;
+    if (dx < 0) dx = -dx;
     if (Y >= 8 && Y <= 12 && dx <= 3) return 2;
     if (Y >= 14 && dx >= 24) return 3;
     return 1;
@@ -46,130 +68,163 @@ static int jet_colour(int x, int y) {    // 0 clear, 1 body, 2 canopy, 3 tips, 4
 
 static void sprite_init(void) {
 #ifdef HAVE_JET_ART
-    for (int i = 0; i < 16; i++) OBJ_PAL[i] = JET_SPR_PAL[i];
-    for (int i = 0; i < 64; i++) OBJ_VRAM[i] = JET_SPR_TILES[i];   // tiles 0..3
+    dma3_copy16(OBJ_PAL, JET_SPR_PAL, 16);
+    dma3_copy16(OBJ_VRAM, JET_SPR_TILES, 64);   // tiles 0..3
 #else
-    OBJ_PAL[1] = RGB15(10, 11, 13);   // body
-    OBJ_PAL[2] = RGB15(4, 17, 20);    // canopy
-    OBJ_PAL[3] = RGB15(30, 11, 2);    // accent
-    OBJ_PAL[4] = RGB15(1, 1, 3);      // outline
-    for (int i = 0; i < 64; i++) OBJ_VRAM[i] = 0;   // tiles 0..3
-    for (int y = 0; y < 16; y++)
+    OBJ_PAL[1] = RGB15(10, 11, 13);             // body
+    OBJ_PAL[2] = RGB15(4, 17, 20);              // canopy
+    OBJ_PAL[3] = RGB15(30, 11, 2);              // accent
+    OBJ_PAL[4] = RGB15(1, 1, 3);                // outline
+    dma3_fill32(OBJ_VRAM, 0, 64 / 2);           // clear tiles 0..3
+    for (int y = 0; y < 16; y++) {
         for (int x = 0; x < 16; x++) {
             int c = jet_colour(x, y);
             if (!c) continue;
-            int tile = (y >> 3) * 2 + (x >> 3);            // 1D mapping, 2 tiles per row
+            int tile = (y >> 3) * 2 + (x >> 3);
             int at = tile * 16 + (y & 7) * 2 + ((x & 7) >> 2);
             int sh = (x & 3) * 4;
             OBJ_VRAM[at] = (u16)((OBJ_VRAM[at] & ~(15 << sh)) | (c << sh));
         }
+    }
 #endif
-    for (int i = 0; i < 128; i++) OAM[i * 4] = 0x0200;      // hide every sprite
-    OAM[0] = (u16)(((JY - 16) & 0xFF) | (3 << 8));          // sprite 0: affine, double-size box (32x32)
-    OAM[1] = (u16)(((JX - 16) & 0x1FF) | (1 << 14));        // 16x16, affine group 0
-    OAM[2] = 0;                                              // tile 0, palette 0
 }
 
-// ── state
-static s32 px, py;          // jet position in the 1024 px world, 8.8
-static s32 yaw, camYaw;     // unbounded; only the low 16 bits matter for sin/cos
-static s32 yawRate;           // turn smoothing (no throttle: full speed always)
-static int alt;             // altitude 0..ALT_MAX: UP climbs, DOWN dives
-static u16 prevK;           // previous frame keys, for double-tap edges
-static int tapDir, tapFrame, uiFrame;   // snap-turn double-tap state
+static void player_reset(PlayerState *p, u16 keys) {
+#ifdef WORLD_SPAWN_X
+    p->px = WORLD_SPAWN_X << 8;
+    p->py = WORLD_SPAWN_Y << 8;
+#else
+    p->px = (WORLD_PX / 2) << 8;
+    p->py = (WORLD_PX / 2) << 8;
+#endif
+    p->yaw = 0;
+    p->cam_yaw = 0;
+    p->yaw_rate_fp = 0;
+    p->alt = 0;
+    p->prev_keys = keys;
+    p->tap_dir = 0;
+    p->tap_frame = 0;
+    p->ui_frame = 0;
+}
 
-static void update(void) {
-    u16 k = (u16)(~REG_KEYINPUT & 0x3FF);
-    int turn = ((k & KEY_RIGHT) ? 1 : 0) - ((k & KEY_LEFT) ? 1 : 0);
-    uiFrame++;
+static void player_update(PlayerState *p, u16 keys) {
+    int turn = ((keys & KEY_RIGHT) ? 1 : 0) - ((keys & KEY_LEFT) ? 1 : 0);
+    p->ui_frame++;
 
-    if ((k & KEY_UP) && !(k & KEY_DOWN)) { if (alt < ALT_MAX) alt += 2; }
-    else if ((k & KEY_DOWN) && !(k & KEY_UP)) { if (alt > 0) alt -= 2; }
+    if ((keys & KEY_UP) && !(keys & KEY_DOWN)) {
+        p->alt += 2;
+        if (p->alt > ALT_MAX) p->alt = ALT_MAX;
+    } else if ((keys & KEY_DOWN) && !(keys & KEY_UP)) {
+        p->alt -= 2;
+        if (p->alt < 0) p->alt = 0;
+    }
 
-    // double-tap left/right: instant 180 to get back behind your tail
-    int rEdge = (k & KEY_RIGHT) && !(prevK & KEY_RIGHT);
-    int lEdge = (k & KEY_LEFT) && !(prevK & KEY_LEFT);
-    prevK = k;
-    if (rEdge || lEdge) {
-        int dir = rEdge ? 1 : -1;
-        if (dir == tapDir && uiFrame - tapFrame < 20) {
-            yaw += dir * 32768;
-            camYaw += dir * 32768;
-            tapDir = 0;
+    // Double-tap left/right: instant 180 flip to get behind pursuers.
+    u16 pressed = (u16)(keys & ~p->prev_keys);
+    p->prev_keys = keys;
+    if (pressed & (KEY_RIGHT | KEY_LEFT)) {
+        s8 dir = (pressed & KEY_RIGHT) ? 1 : -1;
+        if (dir == p->tap_dir && (p->ui_frame - p->tap_frame) < DOUBLE_TAP_WIN) {
+            p->yaw += (s32)dir * 32768;
+            p->cam_yaw += (s32)dir * 32768;
+            p->tap_dir = 0;
         } else {
-            tapDir = dir;
-            tapFrame = uiFrame;
+            p->tap_dir = dir;
+            p->tap_frame = p->ui_frame;
         }
     }
 
-    yawRate += (turn * MAX_RATE - yawRate) / 24;
-    yaw += yawRate;
+    // Division-free turn smoothing in 8-bit sub-precision (zero drift deadzone).
+    s32 target_rate_fp = (turn * MAX_RATE) << 8;
+    p->yaw_rate_fp = approach_fp8(p->yaw_rate_fp, target_rate_fp, YAW_SMOOTH_FP8);
+    p->yaw += p->yaw_rate_fp >> 8;
 
-    px = (px + ((isin(yaw) * FULL_SPEED) >> 8)) & ((WORLD_PX << 8) - 1);
-    py = (py - ((icos(yaw) * FULL_SPEED) >> 8)) & ((WORLD_PX << 8) - 1);
+    p->px = wrap_world(p->px + ((isin(p->yaw) * FULL_SPEED) >> 8));
+    p->py = wrap_world(p->py - ((icos(p->yaw) * FULL_SPEED) >> 8));
 
-    // camera turns part of the way with the jet, a beat late
-    camYaw += (yaw * CAM_NUM / CAM_DEN - camYaw) / 38;
-    // keep the numbers small without a visible jump: 5 turns of yaw = exactly 3 turns of camera
-    if (yaw > 5 * 65536)  { yaw -= 5 * 65536; camYaw -= 3 * 65536; }
-    if (yaw < -5 * 65536) { yaw += 5 * 65536; camYaw += 3 * 65536; }
+    // Camera follows 3/5 (0.6) of yaw with gentle lag; 19661/32768 = 0.600006.
+    s32 cam_target = ((p->yaw >> 5) * 19661) >> 10;
+    p->cam_yaw = approach_fp8(p->cam_yaw, cam_target, CAM_SMOOTH_FP8);
+
+    // Keep yaw bounded without a visual jump: 5 yaw turns == 3 camera turns.
+    if (p->yaw > 5 * 65536) {
+        p->yaw -= 5 * 65536;
+        p->cam_yaw -= 3 * 65536;
+    } else if (p->yaw < -5 * 65536) {
+        p->yaw += 5 * 65536;
+        p->cam_yaw += 3 * 65536;
+    }
 }
 
-// call right after VBlank starts; the affine matrix scales with altitude
-// (zoom out as you climb) while keeping the jet fixed on screen
-static void apply(void) {
-    // background: screen up points along camYaw, and the jet's world position lands on (JX, JY)
-    s32 c = icos(camYaw), s = isin(camYaw);
-    int zf = alt_zoom(alt);               // 8.8 fixed, 256 = 1x, grows with altitude
-    s32 pa = (c * zf) >> 8, pb = -(s * zf) >> 8;   // larger entries = more
-    s32 pc = (s * zf) >> 8, pd = (c * zf) >> 8;    // world per pixel = zoom out
-    REG_BG2PA = (s16)pa;  REG_BG2PB = (s16)pb;
-    REG_BG2PC = (s16)pc;  REG_BG2PD = (s16)pd;
-    REG_BG2X = px - (pa * JX - pb * JY);
-    REG_BG2Y = py - (pc * JX + pd * JY);
-
-    // sprite: rotated by the jet's heading relative to the camera
-    s32 phi = yaw - camYaw;
-    s32 c2 = icos(phi), s2 = isin(phi);
-    OAM[3]  = (u16)c2;   // PA
-    OAM[7]  = (u16)s2;   // PB
-    OAM[11] = (u16)-s2;  // PC
-    OAM[15] = (u16)c2;   // PD
+// Compute BG2 affine parameters during HDraw (anchored so player world pos lands on (JX, JY)).
+static inline void bg_prepare(BgAffine *bg, const PlayerState *p) {
+    s32 c = icos(p->cam_yaw);
+    s32 s = isin(p->cam_yaw);
+    s32 zf = alt_zoom(p->alt);             // 8.8 fixed, 256 = 1x, grows with altitude
+    s32 pa = (c * zf) >> 8;
+    s32 pb = -(s * zf) >> 8;
+    s32 pc = (s * zf) >> 8;
+    s32 pd = (c * zf) >> 8;
+    bg->pa = (s16)pa;
+    bg->pb = (s16)pb;
+    bg->pc = (s16)pc;
+    bg->pd = (s16)pd;
+    bg->x  = p->px - (pa * JX + pb * JY);
+    bg->y  = p->py - (pc * JX + pd * JY);
 }
 
-static void vsync(void) {
-    while (REG_VCOUNT >= 160) {}
-    while (REG_VCOUNT < 160) {}
+// Commit precomputed BG2 affine registers during VBlank (6 register writes).
+static inline void bg_commit(const BgAffine *bg) {
+    REG_BG2PA = bg->pa;
+    REG_BG2PB = bg->pb;
+    REG_BG2PC = bg->pc;
+    REG_BG2PD = bg->pd;
+    REG_BG2X  = bg->x;
+    REG_BG2Y  = bg->y;
 }
 
 int main(void) {
-    REG_DISPCNT = DCNT_BLANK;           // screen off while loading
+    REG_WAITCNT = WAITCNT_OPTIMAL;
+    REG_DISPCNT = DCNT_BLANK;
+
     world_init(7);
     sprite_init();
     game_init();
+    gba_irq_init();
+
     REG_BG2CNT = BG2_AFFINE_1024;
-#ifdef WORLD_SPAWN_X
-    px = WORLD_SPAWN_X << 8;
-    py = WORLD_SPAWN_Y << 8;
-#else
-    px = py = (WORLD_PX / 2) << 8;
-#endif
+
+    PlayerState player;
+    BgAffine bg;
+    player_reset(&player, gba_read_keys());
+
+    // Populate frame 0 cleanly before enabling the LCD.
+    bg_prepare(&bg, &player);
+    game_prepare_draw(&player);
+    gba_vblank_wait();
+    bg_commit(&bg);
+    game_commit_draw();
+
     REG_DISPCNT = DCNT_MODE2 | DCNT_BG2 | DCNT_OBJ | DCNT_OBJ_1D;
 
     for (;;) {
-        if (!game_is_over()) update();
-        if (game_update(px, py, yaw, camYaw, alt)) {   // START on game over
-#ifdef WORLD_SPAWN_X
-            px = WORLD_SPAWN_X << 8;
-            py = WORLD_SPAWN_Y << 8;
-#else
-            px = py = (WORLD_PX / 2) << 8;
-#endif
-            yaw = camYaw = yawRate = 0;
-            alt = 0;
+        u16 keys = gba_read_keys();
+        if (!game_is_over()) {
+            player_update(&player, keys);
         }
-        vsync();
-        apply();
-        game_draw();
+        if (game_update(&player, keys)) {
+            player_reset(&player, keys);
+        }
+
+        // Build all render state during HDraw (zero work left for VBlank).
+        bg_prepare(&bg, &player);
+        game_prepare_draw(&player);
+
+        // Sleep CPU in BIOS HALT until exact start of VBlank.
+        gba_vblank_wait();
+
+        // Tear-free VBlank commit: 6 BG registers + 1 DMA3 OAM copy (~300 cycles).
+        bg_commit(&bg);
+        game_commit_draw();
     }
 }

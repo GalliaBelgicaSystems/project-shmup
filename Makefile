@@ -6,8 +6,9 @@ OBJCOPY := arm-none-eabi-objcopy
 SRC     := $(wildcard source/*.c)
 OBJ     := $(SRC:source/%.c=build/%.o)
 HDR     := $(wildcard include/*.h)
-ARCH    := -mthumb -mthumb-interwork
-CFLAGS  := $(ARCH) -O2 -Wall -Wextra -std=gnu11 -Iinclude -ffunction-sections -fdata-sections
+ARCH    := -mcpu=arm7tdmi -mtune=arm7tdmi -mthumb -mthumb-interwork
+WARN    := -Wall -Wextra -Wshadow -Wundef -Wstrict-prototypes -Wmissing-prototypes
+CFLAGS  := $(ARCH) -O2 $(WARN) -std=gnu11 -Iinclude -ffunction-sections -fdata-sections
 LDFLAGS := $(ARCH) -specs=gba.specs -Wl,--gc-sections
 
 all: $(TARGET).gba

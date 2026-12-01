@@ -1,88 +1,127 @@
-// Shooter layer on the flight demo: bullets, enemies, score, health.
-// Positions are 8.8 fixed point in the wrapping 1024x1024 world.
-// Sprites: 0 jet (affine, owned by main.c), 1..12 player bullets (8x8),
-// 13..20 enemies (16x16), 21..25 score digits, 26..29 health readout,
-// 30..45 enemy bullets (8x8, same tile, red palette bank 1),
-// 46..60 altitude bar track, 61 altitude marker,
-// 62..69 enemy shadows, 70 your shadow (16x16, dark palette bank 2).
-// Tiles 16..31, 32..42 and OBJ palette slots 5..8,15 are ours; jet art keeps 0..15
-// and slots 0..4 (a future exported jet should leave our slots alone).
+// Shooter layer on the flight demo: bullets, orbiting enemies, altitude-gated hits, HUD.
+// Positions are 8.8 fixed-point in the wrapping 1024x1024 world.
+//
+// OAM layout (all built in shadow oam_buf during HDraw, DMA3-copied in VBlank):
+//   0      : player jet (16x16 affine double-size, affine group 0, prio 1)
+//   1..12  : player bullets (8x8, palbank 0, prio 1)
+//   13..20 : enemies (16x16, palbank 0, prio 1)
+//   21..25 : 5-digit score HUD (8x8, prio 0)
+//   26..29 : 3-digit health + '%' HUD (8x8, prio 0)
+//   30..45 : enemy bullets (8x8, palbank 1 red, prio 1)
+//   46..60 : altitude bar track (15 x 8x8, prio 0)
+//   61     : altitude marker (8x8, prio 0)
+//   62..69 : enemy shadows (16x16 or 8x8, palbank 2 dark, prio 2)
+//   70     : player shadow (16x16 or 8x8, palbank 2 dark, prio 2)
+//
+// OBJ tiles 16..42 and palette slots 5..8, 15 belong to this module;
+// jet art keeps tiles 0..15 and palette slots 0..4.
 #include "game.h"
-#include "sin_lut.h"
-#include "world.h"
+#include "math_fp.h"
 
 #if __has_include("jet_sprite.h")
 #include "jet_sprite.h"
 #include "game_sprites.h"
-#define HAVE_GAME_ART 1   // converter output present: shared palette + tiles
+#define HAVE_GAME_ART 1
 #endif
 
-#define MAX_BULLETS 12
-#define MAX_ENEMIES 8
-#define MAX_EBULLETS 16
-#define WRAPMASK ((WORLD_PX << 8) - 1)
+// ── Limits & OAM / tile slots
+#define MAX_BULLETS        12
+#define MAX_ENEMIES        8
+#define MAX_EBULLETS       16
 
-#define BULLET_TILE 16
-#define ENEMY_TILE 17          // 16x16 block: tiles 17..20
-#define DIGIT_TILE 21         // digit d lives in tile 21+d
-#define PCT_TILE 31           // '%' glyph for the health readout
+#define BULLET_TILE        16
+#define ENEMY_TILE         17   // 16x16: tiles 17..20
+#define DIGIT_TILE         21   // '0'..'9' -> tiles 21..30
+#define PCT_TILE           31   // '%' glyph
+#define BAR_TILE           32   // altitude bar track segment
+#define MARK_TILE          33   // altitude marker
+#define SHADOW_L_TILE      34   // 16x16 low-altitude shadow (tiles 34..37)
+#define SHADOW_M_TILE      38   // 16x16 mid-altitude shadow (tiles 38..41)
+#define SHADOW_S_TILE      42   // 8x8 high-altitude shadow
 
-#define BULLET_SPR 1
-#define ENEMY_SPR 13
-#define SCORE_SPR 21       // 5-digit score, top-left
-#define HEALTH_SPR 26      // 3 digits + '%' top-right
-#define EBULLET_SPR 30
-#define BAR_SPR 46       // 15 track segments, fixed left edge
-#define MARK_SPR 61      // altitude marker, slides along the bar
-#define SHADOW_SPR 62    // 8 enemy shadows on the ground below them
-#define BAR_TILE 32      // white outline column, transparent middle
-#define MARK_TILE 33     // solid white bar
-#define SHADOW_L_TILE 34 // 16x16 dark blob (tiles 34..37), low altitude
-#define SHADOW_M_TILE 38 // 16x16 medium blob (tiles 38..41), mid altitude
-#define SHADOW_S_TILE 42 // 8x8 small blob, high altitude; all palette bank 2 slot 5
-#define PLAYER_SHADOW_SPR 70
-#define ALT_HIT_WINDOW 48  // bullets only connect near your altitude:
-                             // climb/dive away from a volley to dodge it
+#define JET_SPR            0
+#define BULLET_SPR         1
+#define ENEMY_SPR          13
+#define SCORE_SPR          21   // 5 digits, top-left
+#define HEALTH_SPR         26   // 3 digits + '%', top-right
+#define EBULLET_SPR        30
+#define BAR_SPR            46   // 15 segments, fixed left edge
+#define MARK_SPR           61   // altitude marker
+#define SHADOW_SPR         62   // 8 enemy shadows
+#define PLAYER_SHADOW_SPR  70
+#define OAM_USED_COUNT     72   // padded to multiple of 4 (covers sprites 0..70)
 
-#define BULLET_SPEED 1100    // subpixels/frame (~4.3 px)
-#define BULLET_LIFE 75
-#define FIRE_COOL 12
-#define ENEMY_SPEED 800      // base subpixels/frame: faster than the jet, so the
-                             // pack keeps up and hangs on your tail (dodge by turning)
-#define ORBIT_R (80 * 256)   // enemies circle you at this distance, in view
-#define ORBIT_RATE 200        // angle steps/frame: full circle in ~5.5 s
-#define SPAWN_EVERY 80       // frames
-#define SPAWN_CAP 3          // max live enemies
-#define SPAWN_DIST (220 * 256)
-#define EBULLET_SPEED 900    // straight shots: faster than the jet, so trailing
-                             // fire can catch you; dodge with height or turns
-#define EBULLET_LIFE 170
-#define KILL_SCORE 100
+// ── Gameplay tuning
+#define ALT_HIT_WINDOW     48   // altitude delta threshold for bullet hits
+#define BULLET_SPEED       1100 // subpixels/frame (~4.3 px)
+#define BULLET_LIFE        75
+#define FIRE_COOL          12
+#define ENEMY_SPEED        800  // base subpixels/frame
+#define ORBIT_R            (80 * 256)
+#define ORBIT_RATE         200  // angle units/frame (~5.5 s per orbit)
+#define SPAWN_EVERY        80   // frames between spawns
+#define SPAWN_CAP          3    // max simultaneous enemies
+#define SPAWN_DIST         (220 * 256)
+#define EBULLET_SPEED      900
+#define EBULLET_LIFE       170
+#define KILL_SCORE         100
+#define MAX_SCORE          99999u
+#define HIT_RADIUS_SQ      (14 * 14)
+#define DESPAWN_DIST_SQ    (420 * 420)
 
-static struct { s32 x, y, vx, vy; int life, active, alt; } bullets[MAX_BULLETS];
-static struct { s32 x, y, vx, vy; int active, spd, cool, alt, orb; } enemies[MAX_ENEMIES];
-static struct { s32 x, y, vx, vy; int life, active, alt; } ebullets[MAX_EBULLETS];
-static int score, health, over, invuln, cool, frame;
-static u32 rng = 0x12345678;
-static s32 cam_ox, cam_oy, cam_c, cam_s;   // frozen camera transform for drawing
-static int cam_alt, cam_zf;                // frozen altitude + zoom (8.8, 256 = 1x)
+// Compact power-of-2 bullet struct (16 bytes): life == 0 means inactive.
+typedef struct {
+    s32 x, y;
+    s16 vx, vy;
+    u8  life;
+    u8  alt;
+    u8  pad[2];
+} Bullet;
 
-static u32 next_rand(void) {
+_Static_assert(sizeof(Bullet) == 16, "Bullet should be 16 bytes for fast indexing");
+
+typedef struct {
+    s32 x, y;
+    s16 vx, vy;
+    u16 spd;
+    u16 orb;
+    u8  cool;
+    u8  alt;
+    u8  active;
+    u8  pad;
+} Enemy;
+
+// ── State (IWRAM BSS)
+static ObjAttr oam_buf[128] __attribute__((aligned(4)));
+static Bullet  bullets[MAX_BULLETS];
+static Bullet  ebullets[MAX_EBULLETS];
+static Enemy   enemies[MAX_ENEMIES];
+
+static u32 score;
+static int health;
+static int over;
+static int invuln;
+static int cool;
+static int spawn_timer;
+static int active_bullets;
+static int active_ebullets;
+static int active_enemies;
+static int score_dirty;
+static int health_dirty;
+static u32 frame;
+static u32 rng = 0x12345678u;
+
+// ── Fast PRNG (zero division)
+static inline u32 next_rand(void) {
     rng = rng * 1664525u + 1013904223u;
     return rng >> 16;
 }
 
-static inline s32 isin(s32 a) { return SIN_LUT[((u32)a >> 8) & 255]; }
-static inline s32 icos(s32 a) { return SIN_LUT[(((u32)a >> 8) + 64) & 255]; }
-
-// wrap a signed world delta into [-131072, 131072) subpixels
-static s32 wrap_delta(s32 d) {
-    if (d > 131072) d -= 262144;
-    else if (d < -131072) d += 262144;
-    return d;
+static inline int rand_range(u32 n) {
+    return (int)((next_rand() * n) >> 16);
 }
 
-// 5-wide digit glyphs, 7 rows; slot 10 is '%' for the health readout
+// ── Tile plotting (init-time only)
 static const u8 FONT[11][8] = {
     {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00}, // 0
     {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E, 0x00}, // 1
@@ -103,393 +142,516 @@ static void tile_plot(int tile, int x, int y, int col) {
     OBJ_VRAM[at] = (u16)((OBJ_VRAM[at] & ~(15 << sh)) | (col << sh));
 }
 
-// 16x16 art into 4 sequential GBA tiles (1D: TL, TR, BL, BR)
 static void tile_plot16(int tile, int x, int y, int col) {
     int t = tile + (y >> 3) * 2 + (x >> 3);
     tile_plot(t, x & 7, y & 7, col);
 }
 
-// filled circle in a 16x16 tile block; (0,0)-(15,15), radius squared = r2
 static void blob16(int tile, int r2, int col) {
-    for (int y = 0; y < 16; y++)
+    for (int y = 0; y < 16; y++) {
         for (int x = 0; x < 16; x++) {
-            int dx = 2 * x - 15, dy = 2 * y - 15;
-            if (dx * dx + dy * dy <= r2) tile_plot16(tile, x, y, col);
+            int dx = 2 * x - 15;
+            int dy = 2 * y - 15;
+            if (dx * dx + dy * dy <= r2) {
+                tile_plot16(tile, x, y, col);
+            }
         }
+    }
 }
 
 #ifndef HAVE_GAME_ART
-// placeholder drone: red ring, dark fill, orange core, 16x16
 static int enemy_colour(int x, int y) {
-    int dx = 2 * x - 15, dy = 2 * y - 15;
+    int dx = 2 * x - 15;
+    int dy = 2 * y - 15;
     int q = dx * dx + dy * dy;
     if (q > 392) return 0;
     if (q > 242) return 6;
-    if (q > 50) return 7;
+    if (q > 50)  return 7;
     return 8;
 }
 #endif
 
 static void build_tiles(void) {
-    for (int i = 0; i < 27 * 16; i++) OBJ_VRAM[16 * 16 + i] = 0;  // tiles 16..42
+    dma3_fill32(&OBJ_VRAM[16 * 16], 0, (27 * 16) / 2); // clear tiles 16..42
 #ifdef HAVE_GAME_ART
-    for (int i = 0; i < 256; i++) OBJ_VRAM[16 * 16 + i] = GAME_SPR_TILES[i];
+    dma3_copy16(&OBJ_VRAM[16 * 16], GAME_SPR_TILES, 256);
 #else
-    for (int y = 2; y < 6; y++)                                  // bullet: 4x4 hot core
-        for (int x = 2; x < 6; x++)
+    for (int y = 2; y < 6; y++) {
+        for (int x = 2; x < 6; x++) {
             tile_plot(BULLET_TILE, x, y, 5);
-    for (int y = 0; y < 16; y++)                                 // enemy drone
+        }
+    }
+    for (int y = 0; y < 16; y++) {
         for (int x = 0; x < 16; x++) {
             int c = enemy_colour(x, y);
-            if (!c) continue;
-            int t = ENEMY_TILE + (y >> 3) * 2 + (x >> 3);
-            tile_plot(t, x & 7, y & 7, c);
+            if (c) tile_plot16(ENEMY_TILE, x, y, c);
         }
+    }
 #endif
-    for (int g = 0; g < 11; g++)                                // font + pip (always ours)
-        for (int y = 0; y < 7; y++)
-            for (int x = 0; x < 5; x++)
-                if ((FONT[g][y] >> (4 - x)) & 1)
+    for (int g = 0; g < 11; g++) {
+        for (int y = 0; y < 7; y++) {
+            for (int x = 0; x < 5; x++) {
+                if ((FONT[g][y] >> (4 - x)) & 1) {
                     tile_plot(DIGIT_TILE + g, x, y, g == 10 ? 6 : 15);
-    for (int y = 0; y < 8; y++) {                               // altitude bar track
-        tile_plot(BAR_TILE, 0, y, 15);                           // white outline column
+                }
+            }
+        }
+    }
+    for (int y = 0; y < 8; y++) {
+        tile_plot(BAR_TILE, 0, y, 15);
         tile_plot(BAR_TILE, 7, y, 15);
     }
-    for (int y = 2; y < 6; y++)                                 // altitude marker bar
-        for (int x = 0; x < 8; x++)
-            tile_plot(MARK_TILE, x, y, 15);
-    blob16(SHADOW_L_TILE, 200, 5);   // big soft shadow, low altitude
-    blob16(SHADOW_M_TILE, 100, 5);   // medium shadow, mid altitude
-    for (int y = 0; y < 8; y++)      // small shadow, high altitude
+    for (int y = 2; y < 6; y++) {
         for (int x = 0; x < 8; x++) {
-            int dx = 2 * x - 7, dy = 2 * y - 7;
-            if (dx * dx + dy * dy <= 40) tile_plot(SHADOW_S_TILE, x, y, 5);
+            tile_plot(MARK_TILE, x, y, 15);
         }
+    }
+    blob16(SHADOW_L_TILE, 200, 5);
+    blob16(SHADOW_M_TILE, 100, 5);
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            int dx = 2 * x - 7;
+            int dy = 2 * y - 7;
+            if (dx * dx + dy * dy <= 40) {
+                tile_plot(SHADOW_S_TILE, x, y, 5);
+            }
+        }
+    }
 }
 
 static void clear_field(void) {
-    for (int i = 0; i < MAX_BULLETS; i++) bullets[i].active = 0;
-    for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = 0;
-    for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].active = 0;
+    for (int i = 0; i < MAX_BULLETS; i++)  bullets[i].life = 0;
+    for (int i = 0; i < MAX_ENEMIES; i++)  enemies[i].active = 0;
+    for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
+    active_bullets = 0;
+    active_ebullets = 0;
+    active_enemies = 0;
     score = 0;
     health = 100;
     over = 0;
     invuln = 0;
     cool = 0;
+    spawn_timer = SPAWN_EVERY;
+    score_dirty = 1;
+    health_dirty = 1;
 }
 
 void game_init(void) {
 #ifndef HAVE_GAME_ART
-    OBJ_PAL[5] = RGB15(31, 28, 8);    // bullet: hot yellow
-    OBJ_PAL[6] = RGB15(30, 4, 4);     // enemy red / life pips
-    OBJ_PAL[7] = RGB15(13, 2, 2);     // enemy dark fill
-    OBJ_PAL[8] = RGB15(30, 15, 4);    // enemy orange core
+    OBJ_PAL[5]  = RGB15(31, 28, 8);   // bullet: hot yellow
+    OBJ_PAL[6]  = RGB15(30, 4, 4);    // enemy red / '%'
+    OBJ_PAL[7]  = RGB15(13, 2, 2);    // enemy dark fill
+    OBJ_PAL[8]  = RGB15(30, 15, 4);   // enemy orange core
     OBJ_PAL[15] = RGB15(31, 31, 31);  // HUD digits: white
-#else
-    // shared palette already loaded by sprite_init() from JET_SPR_PAL;
-    // slots 5 (bullet), 6/7/8 (enemy), 15 (digits) are pinned by the converter
 #endif
     build_tiles();
-    // OBJ palette bank 1 mirrors bank 0, except slot 5 is enemy-bullet red:
-    // same bolt tile, red tint, selectable per sprite via attr2 bits 12..15.
-    for (int i = 0; i < 16; i++) OBJ_PAL[16 + i] = OBJ_PAL[i];
-    OBJ_PAL[16 + 5] = RGB15(30, 6, 6);
-    // OBJ palette bank 2 mirrors bank 0, except slot 5 is shadow dark grey.
-    for (int i = 0; i < 16; i++) OBJ_PAL[32 + i] = OBJ_PAL[i];
-    OBJ_PAL[32 + 5] = RGB15(10, 10, 12);
-    for (int i = 0; i < 15; i++) {   // altitude bar track, fixed left edge
-        OAM[(BAR_SPR + i) * 4] = (u16)(30 + i * 8);
-        OAM[(BAR_SPR + i) * 4 + 1] = 3;
-        OAM[(BAR_SPR + i) * 4 + 2] = BAR_TILE;
+
+    // Palette bank 1: mirror bank 0 with red slot 5 (enemy bullets).
+    // Palette bank 2: mirror bank 0 with dark grey slot 5 (shadows).
+    for (int i = 0; i < 16; i++) {
+        u16 c = OBJ_PAL[i];
+        OBJ_PAL[16 + i] = c;
+        OBJ_PAL[32 + i] = c;
     }
+    OBJ_PAL[16 + 5] = RGB15(30, 6, 6);
+    OBJ_PAL[32 + 5] = RGB15(10, 10, 12);
+
+    // Initialize shadow OAM: hide all 128 sprites, then place static HUD slots once.
+    for (int i = 0; i < 128; i++) {
+        oam_buf[i].attr0 = ATTR0_HIDE;
+        oam_buf[i].attr1 = 0;
+        oam_buf[i].attr2 = 0;
+        oam_buf[i].fill  = 0;
+    }
+
+    // Player jet fixed attributes (affine group 0, 16x16, prio 1).
+    oam_buf[JET_SPR].attr1 = (u16)(((JX - 16) & ATTR1_X_MASK) | ATTR1_SIZE_16);
+    oam_buf[JET_SPR].attr2 = (u16)(0 | ATTR2_PRIO(1));
+
+    // Score digits (5 sprites, top-left, prio 0).
+    for (int i = 0; i < 5; i++) {
+        oam_buf[SCORE_SPR + i].attr0 = 4;
+        oam_buf[SCORE_SPR + i].attr1 = (u16)(4 + i * 9);
+        oam_buf[SCORE_SPR + i].attr2 = (u16)(DIGIT_TILE | ATTR2_PRIO(0));
+    }
+
+    // Health digits + '%' (top-right, prio 0).
+    for (int i = 0; i < 3; i++) {
+        oam_buf[HEALTH_SPR + i].attr0 = 4;
+        oam_buf[HEALTH_SPR + i].attr1 = (u16)(200 + i * 9);
+        oam_buf[HEALTH_SPR + i].attr2 = (u16)(DIGIT_TILE | ATTR2_PRIO(0));
+    }
+    oam_buf[HEALTH_SPR + 3].attr0 = 4;
+    oam_buf[HEALTH_SPR + 3].attr1 = 227;
+    oam_buf[HEALTH_SPR + 3].attr2 = (u16)(PCT_TILE | ATTR2_PRIO(0));
+
+    // Altitude bar track (15 fixed segments, left edge, prio 0).
+    for (int i = 0; i < 15; i++) {
+        oam_buf[BAR_SPR + i].attr0 = (u16)(30 + i * 8);
+        oam_buf[BAR_SPR + i].attr1 = 3;
+        oam_buf[BAR_SPR + i].attr2 = (u16)(BAR_TILE | ATTR2_PRIO(0));
+    }
+    oam_buf[MARK_SPR].attr1 = 3;
+    oam_buf[MARK_SPR].attr2 = (u16)(MARK_TILE | ATTR2_PRIO(0));
+
+    // Push all 128 sprites once so sprites 72..127 are hidden in hardware OAM.
+    dma3_copy32(OAM, oam_buf, sizeof(oam_buf) / 4);
+
     frame = 0;
-    rng = 0x12345678;
+    rng = 0x12345678u;
     clear_field();
 }
 
-int game_is_over(void) { return over; }
+int game_is_over(void) {
+    return over;
+}
 
-static void fire(s32 px, s32 py, s32 yaw) {
+// ── Per-frame simulation helpers (inlined into IWRAM ARM game_update)
+static inline void fire_player_bullet(s32 px, s32 py, s32 yaw, int palt) {
+    if (active_bullets >= MAX_BULLETS) return;
     for (int i = 0; i < MAX_BULLETS; i++) {
-        if (bullets[i].active) continue;
-        s32 s = isin(yaw), c = icos(yaw);
-        bullets[i].x = px + ((s * 5120) >> 8);    // nose, 20 px ahead
-        bullets[i].y = py - ((c * 5120) >> 8);
-        bullets[i].vx = (s * BULLET_SPEED) >> 8;
-        bullets[i].vy = -((c * BULLET_SPEED) >> 8);
+        if (bullets[i].life) continue;
+        s32 s = isin(yaw);
+        s32 c = icos(yaw);
+        bullets[i].x = wrap_world(px + ((s * 5120) >> 8)); // 20 px ahead of nose
+        bullets[i].y = wrap_world(py - ((c * 5120) >> 8));
+        bullets[i].vx = (s16)((s * BULLET_SPEED) >> 8);
+        bullets[i].vy = (s16)(-((c * BULLET_SPEED) >> 8));
         bullets[i].life = BULLET_LIFE;
-        bullets[i].alt = cam_alt;   // straight and level: dives dodge, climbs engage
-        bullets[i].active = 1;
+        bullets[i].alt = (u8)palt;
+        active_bullets++;
         return;
     }
 }
 
-// aim enemy i at a world point (shortest way round the wrapping world)
-static void aim_at(int i, s32 tx, s32 ty) {
-    s32 dx = wrap_delta(tx - enemies[i].x);
-    s32 dy = wrap_delta(ty - enemies[i].y);
-    s32 ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
-    s32 m = ax > ay ? ax : ay;
-    if (m < 256) m = 256;
-    enemies[i].vx = dx * enemies[i].spd / m;
-    enemies[i].vy = dy * enemies[i].spd / m;
+static inline void aim_enemy_at(Enemy *e, s32 tx, s32 ty) {
+    s32 dx = wrap_delta(tx - e->x);
+    s32 dy = wrap_delta(ty - e->y);
+    aim_velocity(dx, dy, e->spd, &e->vx, &e->vy);
 }
 
-static void spawn(s32 px, s32 py) {
-    if ((frame % SPAWN_EVERY) != 0) return;
-    int n = 0;
-    for (int i = 0; i < MAX_ENEMIES; i++) n += enemies[i].active;
-    if (n >= SPAWN_CAP) return;
+static inline void spawn_enemy(s32 px, s32 py) {
+    if (--spawn_timer > 0) return;
+    spawn_timer = SPAWN_EVERY;
+    if (active_enemies >= SPAWN_CAP) return;
+
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (enemies[i].active) continue;
-        u32 r = next_rand();
-        s32 a = (s32)((r & 255) << 8);
-        s32 s = isin(a), c = icos(a);
-        enemies[i].x = (px + ((s * SPAWN_DIST) >> 8)) & WRAPMASK;
-        enemies[i].y = (py - ((c * SPAWN_DIST) >> 8)) & WRAPMASK;
-        enemies[i].spd = ENEMY_SPEED + (s32)(r % 100);
-        enemies[i].cool = 60 + (s32)(r % 60);
-        enemies[i].alt = 0;   // climbs up to engage you
-        enemies[i].orb = (int)(r & 0xFFFF);
-        aim_at(i, px, py);
-        enemies[i].active = 1;
+        Enemy *e = &enemies[i];
+        s32 a = (s32)((next_rand() & 255u) << 8);
+        s32 s = isin(a);
+        s32 c = icos(a);
+        e->x = wrap_world(px + ((s * SPAWN_DIST) >> 8));
+        e->y = wrap_world(py - ((c * SPAWN_DIST) >> 8));
+        e->spd = (u16)(ENEMY_SPEED + rand_range(100));
+        e->cool = (u8)(60 + rand_range(60));
+        e->alt = 0;
+        e->orb = (u16)next_rand();
+        e->active = 1;
+        aim_enemy_at(e, px, py);
+        active_enemies++;
         return;
     }
 }
 
-// straight shot at the player's current position (no homing)
-static void enemy_fire(int i, s32 px, s32 py) {
-    for (int b = 0; b < MAX_EBULLETS; b++) {
-        if (ebullets[b].active) continue;
-        s32 dx = wrap_delta(px - enemies[i].x);
-        s32 dy = wrap_delta(py - enemies[i].y);
-        s32 ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
-        s32 m = ax > ay ? ax : ay;
-        if (m < 256) return;   // on top of the player: hold fire, don't kamikaze
-        ebullets[b].x = enemies[i].x;
-        ebullets[b].y = enemies[i].y;
-        ebullets[b].vx = dx * EBULLET_SPEED / m;
-        ebullets[b].vy = dy * EBULLET_SPEED / m;
-        ebullets[b].life = EBULLET_LIFE;
-        ebullets[b].alt = enemies[i].alt;   // straight and level like yours
-        ebullets[b].active = 1;
-        return;
-    }
-}
+static inline void enemy_fire(const Enemy *e, s32 px, s32 py) {
+    if (active_ebullets >= MAX_EBULLETS) return;
+    s32 dx = wrap_delta(px - e->x);
+    s32 dy = wrap_delta(py - e->y);
+    u32 ax = (u32)(dx < 0 ? -dx : dx);
+    u32 ay = (u32)(dy < 0 ? -dy : dy);
+    if ((ax > ay ? ax : ay) < 256u) return; // on top of player: hold fire
 
-static void step_things(s32 px, s32 py, s32 yaw, int palt) {
-    (void)yaw;
-    for (int i = 0; i < MAX_BULLETS; i++) {
-        if (!bullets[i].active) continue;
-        bullets[i].x = (bullets[i].x + bullets[i].vx) & WRAPMASK;
-        bullets[i].y = (bullets[i].y + bullets[i].vy) & WRAPMASK;
-        if (--bullets[i].life <= 0) bullets[i].active = 0;
-    }
     for (int i = 0; i < MAX_EBULLETS; i++) {
-        if (!ebullets[i].active) continue;
-        ebullets[i].x = (ebullets[i].x + ebullets[i].vx) & WRAPMASK;
-        ebullets[i].y = (ebullets[i].y + ebullets[i].vy) & WRAPMASK;
-        if (--ebullets[i].life <= 0) ebullets[i].active = 0;
-    }
-    for (int i = 0; i < MAX_ENEMIES; i++) {
-        if (!enemies[i].active) continue;
-        // circle the jet: orbit point swings around you so drones stay
-        // visible, crossing in front regularly instead of hiding behind
-        enemies[i].orb += (i & 1) ? -ORBIT_RATE : ORBIT_RATE;
-        s32 ox = (px + ((isin(enemies[i].orb) * ORBIT_R) >> 8)) & WRAPMASK;
-        s32 oy = (py - ((icos(enemies[i].orb) * ORBIT_R) >> 8)) & WRAPMASK;
-        aim_at(i, ox, oy);
-        if (enemies[i].alt < palt) {   // match your height to follow you
-            enemies[i].alt += 4;
-            if (enemies[i].alt > palt) enemies[i].alt = palt;
-        } else if (enemies[i].alt > palt) {
-            enemies[i].alt -= 4;
-            if (enemies[i].alt < palt) enemies[i].alt = palt;
-        }
-        enemies[i].x = (enemies[i].x + enemies[i].vx) & WRAPMASK;
-        enemies[i].y = (enemies[i].y + enemies[i].vy) & WRAPMASK;
-        s32 dx = wrap_delta(px - enemies[i].x) >> 8;
-        s32 dy = wrap_delta(py - enemies[i].y) >> 8;
-        if (dx * dx + dy * dy > 420 * 420) {
-            enemies[i].active = 0;  // lost it
-            continue;
-        }
-        if (--enemies[i].cool <= 0) {
-            enemies[i].cool = 100 + (int)(next_rand() % 80);
-            enemy_fire(i, px, py);
-        }
+        if (ebullets[i].life) continue;
+        Bullet *b = &ebullets[i];
+        b->x = e->x;
+        b->y = e->y;
+        aim_velocity(dx, dy, EBULLET_SPEED, &b->vx, &b->vy);
+        b->life = EBULLET_LIFE;
+        b->alt = e->alt;
+        active_ebullets++;
+        return;
     }
 }
 
-static void collide(s32 px, s32 py) {
-    for (int b = 0; b < MAX_BULLETS; b++) {
-        if (!bullets[b].active) continue;
-        for (int e = 0; e < MAX_ENEMIES; e++) {
-            if (!enemies[e].active) continue;
-            int da = bullets[b].alt - enemies[e].alt;   // dives dodge, climbs engage
-            if (da < 0) da = -da;
-            if (da >= ALT_HIT_WINDOW) continue;
-            s32 dx = wrap_delta(bullets[b].x - enemies[e].x) >> 8;
-            s32 dy = wrap_delta(bullets[b].y - enemies[e].y) >> 8;
-            if (dx * dx + dy * dy < 14 * 14) {
-                bullets[b].active = 0;
-                enemies[e].active = 0;
-                score += KILL_SCORE;
-                break;
+static inline void step_entities(s32 px, s32 py, int palt) {
+    if (active_bullets > 0) {
+        for (int i = 0; i < MAX_BULLETS; i++) {
+            Bullet *b = &bullets[i];
+            if (!b->life) continue;
+            b->x = wrap_world(b->x + b->vx);
+            b->y = wrap_world(b->y + b->vy);
+            if (--b->life == 0) active_bullets--;
+        }
+    }
+    if (active_ebullets > 0) {
+        for (int i = 0; i < MAX_EBULLETS; i++) {
+            Bullet *b = &ebullets[i];
+            if (!b->life) continue;
+            b->x = wrap_world(b->x + b->vx);
+            b->y = wrap_world(b->y + b->vy);
+            if (--b->life == 0) active_ebullets--;
+        }
+    }
+    if (active_enemies > 0) {
+        for (int i = 0; i < MAX_ENEMIES; i++) {
+            Enemy *e = &enemies[i];
+            if (!e->active) continue;
+
+            // Orbit around the player so drones stay visible and cross in front.
+            e->orb = (u16)(e->orb + ((i & 1) ? -ORBIT_RATE : ORBIT_RATE));
+            s32 ox = wrap_world(px + ((isin(e->orb) * ORBIT_R) >> 8));
+            s32 oy = wrap_world(py - ((icos(e->orb) * ORBIT_R) >> 8));
+            aim_enemy_at(e, ox, oy);
+
+            // Match player's altitude at 4 units/frame.
+            int ea = e->alt;
+            if (ea < palt) {
+                ea += 4;
+                if (ea > palt) ea = palt;
+            } else if (ea > palt) {
+                ea -= 4;
+                if (ea < palt) ea = palt;
+            }
+            e->alt = (u8)ea;
+
+            e->x = wrap_world(e->x + e->vx);
+            e->y = wrap_world(e->y + e->vy);
+
+            s32 dx = wrap_delta(px - e->x) >> 8;
+            s32 dy = wrap_delta(py - e->y) >> 8;
+            if (dx * dx + dy * dy > DESPAWN_DIST_SQ) {
+                e->active = 0;
+                active_enemies--;
+                continue;
+            }
+            if (--e->cool == 0) {
+                e->cool = (u8)(100 + rand_range(80));
+                enemy_fire(e, px, py);
             }
         }
     }
-    if (invuln) return;
-    // enemies no longer kamikaze: only their straight shots can hurt the jet
-    for (int b = 0; b < MAX_EBULLETS; b++) {
-        if (!ebullets[b].active) continue;
-        int da = cam_alt - ebullets[b].alt;   // flying at another height dodges
-        if (da < 0) da = -da;
-        if (da >= ALT_HIT_WINDOW) continue;
-        s32 dx = wrap_delta(px - ebullets[b].x) >> 8;
-        s32 dy = wrap_delta(py - ebullets[b].y) >> 8;
-        if (dx * dx + dy * dy < 14 * 14) {
-            for (int k = 0; k < MAX_EBULLETS; k++) ebullets[k].active = 0;
+}
+
+static inline void check_collisions(s32 px, s32 py, int palt) {
+    if (active_bullets > 0 && active_enemies > 0) {
+        for (int bi = 0; bi < MAX_BULLETS; bi++) {
+            Bullet *b = &bullets[bi];
+            if (!b->life) continue;
+            for (int ei = 0; ei < MAX_ENEMIES; ei++) {
+                Enemy *e = &enemies[ei];
+                if (!e->active) continue;
+                int da = (int)b->alt - (int)e->alt;
+                if ((u32)(da + (ALT_HIT_WINDOW - 1)) >= (u32)(2 * ALT_HIT_WINDOW - 1))
+                    continue;
+                s32 dx = wrap_delta(b->x - e->x) >> 8;
+                if ((u32)(dx + 13) > 26u) continue;
+                s32 dy = wrap_delta(b->y - e->y) >> 8;
+                if ((u32)(dy + 13) > 26u) continue;
+                if (dx * dx + dy * dy < HIT_RADIUS_SQ) {
+                    b->life = 0;
+                    active_bullets--;
+                    e->active = 0;
+                    active_enemies--;
+                    score += KILL_SCORE;
+                    if (score > MAX_SCORE) score = MAX_SCORE;
+                    score_dirty = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (invuln || active_ebullets == 0) return;
+
+    for (int bi = 0; bi < MAX_EBULLETS; bi++) {
+        Bullet *b = &ebullets[bi];
+        if (!b->life) continue;
+        int da = palt - (int)b->alt;
+        if ((u32)(da + (ALT_HIT_WINDOW - 1)) >= (u32)(2 * ALT_HIT_WINDOW - 1))
+            continue;
+        s32 dx = wrap_delta(px - b->x) >> 8;
+        if ((u32)(dx + 13) > 26u) continue;
+        s32 dy = wrap_delta(py - b->y) >> 8;
+        if ((u32)(dy + 13) > 26u) continue;
+        if (dx * dx + dy * dy < HIT_RADIUS_SQ) {
+            for (int k = 0; k < MAX_EBULLETS; k++) ebullets[k].life = 0;
+            active_ebullets = 0;
             invuln = 120;
             health -= 10;
             if (health <= 0) {
                 health = 0;
                 over = 1;
             }
+            health_dirty = 1;
             return;
         }
     }
 }
 
-int game_update(s32 px, s32 py, s32 yaw, s32 camYaw, int alt) {
+int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
     frame++;
-    cam_c = icos(camYaw);
-    cam_s = isin(camYaw);
-    cam_ox = px - (cam_c * JX - cam_s * JY);
-    cam_oy = py - (cam_s * JX + cam_c * JY);
-    cam_alt = alt;
-    cam_zf = alt_zoom(alt);
-    u16 k = (u16)(~REG_KEYINPUT & 0x3FF);
     if (over) {
-        if (k & KEY_START) {
+        if (keys & KEY_START) {
             clear_field();
             frame = 0;
-            rng = 0x12345678;
-            return 1;   // caller resets the jet to spawn
+            rng = 0x12345678u;
+            return 1;
         }
         return 0;
     }
     if (cool) cool--;
 #ifdef AUTOFIRE
-    if (!cool) { fire(px, py, yaw); cool = FIRE_COOL; }  // headless test hook
+    if (!cool) {
+        fire_player_bullet(p->px, p->py, p->yaw, p->alt);
+        cool = FIRE_COOL;
+    }
 #else
-    if ((k & KEY_B) && !cool) {
-        fire(px, py, yaw);
+    if ((keys & KEY_B) && !cool) {
+        fire_player_bullet(p->px, p->py, p->yaw, p->alt);
         cool = FIRE_COOL;
     }
 #endif
-    spawn(px, py);
-    step_things(px, py, yaw, alt);
-    collide(px, py);
+    spawn_enemy(p->px, p->py);
+    step_entities(p->px, p->py, p->alt);
+    check_collisions(p->px, p->py, p->alt);
     if (invuln) invuln--;
     return 0;
 }
 
-// world (8.8) -> screen pixels through the frozen camera transform,
-// scaled about the jet by the zoom factor (cam_zf, 8.8 fixed, 256 = 1x)
-static int w2sx(s32 wx, s32 wy) {
-    s32 dx = wrap_delta(wx - cam_ox), dy = wrap_delta(wy - cam_oy);
-    int ux = (int)(((cam_c * dx >> 8) + (cam_s * dy >> 8)) >> 8);
-    return JX + (ux - JX) * 256 / cam_zf;
-}
-static int w2sy(s32 wx, s32 wy) {
-    s32 dx = wrap_delta(wx - cam_ox), dy = wrap_delta(wy - cam_oy);
-    int uy = (int)(((-cam_s * dx >> 8) + (cam_c * dy >> 8)) >> 8);
-    return JY + (uy - JY) * 256 / cam_zf;
-}
-
-static void spr(int n, int x, int y, int tile, int sizebit, int palbank) {
-    if (x < -24 || x > 240 + 24 || y < -24 || y > 160 + 24) {
-        OAM[n * 4] = 0x0200;   // hide (GBA coords wrap, so clip explicitly)
+// ── Shadow OAM preparation (IWRAM ARM, runs during HDraw, zero divisions)
+static inline void oam_set(int n, int x, int y, int tile, u16 sizebit, int prio, int palbank) {
+    if (x <= -16 || x >= SCREEN_W || y <= -16 || y >= SCREEN_H) {
+        oam_buf[n].attr0 = ATTR0_HIDE;
         return;
     }
-    OAM[n * 4] = (u16)(y & 0xFF);
-    OAM[n * 4 + 1] = (u16)((x & 0x1FF) | sizebit);
-    OAM[n * 4 + 2] = (u16)(tile | (palbank << 12));
+    oam_buf[n].attr0 = (u16)((u32)y & ATTR0_Y_MASK);
+    oam_buf[n].attr1 = (u16)(((u32)x & ATTR1_X_MASK) | sizebit);
+    oam_buf[n].attr2 = (u16)((u32)tile | ATTR2_PRIO(prio) | ATTR2_PALBANK(palbank));
 }
 
-// shadow for a plane at absolute altitude alt, drawn at its ground point:
-// low = big blob just below, high = small blob far below (sun straight above)
-static void draw_shadow(int n, int sx, int sy, int alt) {
+static inline void draw_shadow(int n, int sx, int sy, int alt) {
     int dy = alt >> 2;
     if (dy > 48) dy = 48;
-    if (alt < 85)
-        spr(n, sx - 8, sy - 8 + dy, SHADOW_L_TILE, 1 << 14, 2);
-    else if (alt < 170)
-        spr(n, sx - 8, sy - 8 + dy, SHADOW_M_TILE, 1 << 14, 2);
-    else
-        spr(n, sx - 4, sy - 4 + dy, SHADOW_S_TILE, 0, 2);
+    if (alt < 85) {
+        oam_set(n, sx - 8, sy - 8 + dy, SHADOW_L_TILE, ATTR1_SIZE_16, 2, 2);
+    } else if (alt < 170) {
+        oam_set(n, sx - 8, sy - 8 + dy, SHADOW_M_TILE, ATTR1_SIZE_16, 2, 2);
+    } else {
+        oam_set(n, sx - 4, sy - 4 + dy, SHADOW_S_TILE, ATTR1_SIZE_8, 2, 2);
+    }
 }
 
-void game_draw(void) {
-    if (invuln && ((frame >> 3) & 1))   // hit blink
-        OAM[0] = 0x0200;
-    else
-        OAM[0] = (u16)(((JY - 16) & 0xFF) | (3 << 8));   // affine, double-size 32x32 box
-    OAM[1] = (u16)(((JX - 16) & 0x1FF) | (1 << 14));     // 16x16, affine group 0
-    OAM[2] = 0;                                          // tile 0, palette 0
-    draw_shadow(PLAYER_SHADOW_SPR, JX, JY, cam_alt);     // yours follows you
+// Division-free base-10 digit updates (only run when score or health changes).
+static IWRAM_CODE void update_score_hud(void) {
+    static const u32 POW10[4] = { 10000u, 1000u, 100u, 10u };
+    u32 v = score;
+    for (int i = 0; i < 4; i++) {
+        u32 p10 = POW10[i];
+        u32 d = 0;
+        while (v >= p10) {
+            v -= p10;
+            d++;
+        }
+        oam_buf[SCORE_SPR + i].attr2 = (u16)((DIGIT_TILE + d) | ATTR2_PRIO(0));
+    }
+    oam_buf[SCORE_SPR + 4].attr2 = (u16)((DIGIT_TILE + v) | ATTR2_PRIO(0));
+    score_dirty = 0;
+}
+
+static IWRAM_CODE void update_health_hud(void) {
+    int h = health;
+    int d0 = 0;
+    while (h >= 100) { h -= 100; d0++; }
+    int d1 = 0;
+    while (h >= 10)  { h -= 10;  d1++; }
+    oam_buf[HEALTH_SPR + 0].attr2 = (u16)((DIGIT_TILE + d0) | ATTR2_PRIO(0));
+    oam_buf[HEALTH_SPR + 1].attr2 = (u16)((DIGIT_TILE + d1) | ATTR2_PRIO(0));
+    oam_buf[HEALTH_SPR + 2].attr2 = (u16)((DIGIT_TILE + h)  | ATTR2_PRIO(0));
+    health_dirty = 0;
+}
+
+void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
+    // Precompute zoomed inverse-rotation basis (4.12 fixed) once for the whole frame.
+    s32 cam_c = icos(p->cam_yaw);
+    s32 cam_s = isin(p->cam_yaw);
+    s32 inv_z = (s32)INV_ZOOM_LUT[p->alt]; // 2^23 / (256 + alt)
+    s32 cz = (cam_c * inv_z) >> 11;        // [-4096..4096]
+    s32 sz = (cam_s * inv_z) >> 11;
+    s32 px = p->px;
+    s32 py = p->py;
+
+    // Player jet hit-blink & relative heading affine matrix (group 0).
+    if (invuln && ((frame >> 3) & 1u)) {
+        oam_buf[JET_SPR].attr0 = ATTR0_HIDE;
+    } else {
+        oam_buf[JET_SPR].attr0 = (u16)(((JY - 16) & ATTR0_Y_MASK) | ATTR0_AFFINE_DBL);
+    }
+    s32 phi = p->yaw - p->cam_yaw;
+    s16 c2 = (s16)icos(phi);
+    s16 s2 = (s16)isin(phi);
+    ObjAffine *aff = (ObjAffine *)oam_buf;
+    aff[0].pa = c2;
+    aff[0].pb = s2;
+    aff[0].pc = (s16)-s2;
+    aff[0].pd = c2;
+
+    draw_shadow(PLAYER_SHADOW_SPR, JX, JY, p->alt);
+
+    // Player bullets.
     for (int i = 0; i < MAX_BULLETS; i++) {
-        if (!bullets[i].active) {
-            OAM[(BULLET_SPR + i) * 4] = 0x0200;
+        const Bullet *b = &bullets[i];
+        if (!b->life) {
+            oam_buf[BULLET_SPR + i].attr0 = ATTR0_HIDE;
             continue;
         }
-        spr(BULLET_SPR + i, w2sx(bullets[i].x, bullets[i].y) - 4,
-            w2sy(bullets[i].x, bullets[i].y) - 4, BULLET_TILE, 0, 0);
+        s32 dx = wrap_delta(b->x - px);
+        s32 dy = wrap_delta(b->y - py);
+        int sx = JX + ((cz * dx + sz * dy + (1 << 19)) >> 20);
+        int sy = JY + ((-sz * dx + cz * dy + (1 << 19)) >> 20);
+        oam_set(BULLET_SPR + i, sx - 4, sy - 4, BULLET_TILE, ATTR1_SIZE_8, 1, 0);
     }
-    for (int i = 0; i < MAX_EBULLETS; i++) {   // enemy straight shots, red bank
-        if (!ebullets[i].active) {
-            OAM[(EBULLET_SPR + i) * 4] = 0x0200;
+
+    // Enemy bullets (red palette bank 1).
+    for (int i = 0; i < MAX_EBULLETS; i++) {
+        const Bullet *b = &ebullets[i];
+        if (!b->life) {
+            oam_buf[EBULLET_SPR + i].attr0 = ATTR0_HIDE;
             continue;
         }
-        spr(EBULLET_SPR + i, w2sx(ebullets[i].x, ebullets[i].y) - 4,
-            w2sy(ebullets[i].x, ebullets[i].y) - 4, BULLET_TILE, 0, 1);
+        s32 dx = wrap_delta(b->x - px);
+        s32 dy = wrap_delta(b->y - py);
+        int sx = JX + ((cz * dx + sz * dy + (1 << 19)) >> 20);
+        int sy = JY + ((-sz * dx + cz * dy + (1 << 19)) >> 20);
+        oam_set(EBULLET_SPR + i, sx - 4, sy - 4, BULLET_TILE, ATTR1_SIZE_8, 1, 1);
     }
+
+    // Enemies + ground shadows.
     for (int i = 0; i < MAX_ENEMIES; i++) {
-        if (!enemies[i].active) {
-            OAM[(ENEMY_SPR + i) * 4] = 0x0200;
-            OAM[(SHADOW_SPR + i) * 4] = 0x0200;
+        const Enemy *e = &enemies[i];
+        if (!e->active) {
+            oam_buf[ENEMY_SPR + i].attr0 = ATTR0_HIDE;
+            oam_buf[SHADOW_SPR + i].attr0 = ATTR0_HIDE;
             continue;
         }
-        int ex = w2sx(enemies[i].x, enemies[i].y);
-        int ey = w2sy(enemies[i].x, enemies[i].y);
-        draw_shadow(SHADOW_SPR + i, ex, ey, enemies[i].alt);
-        spr(ENEMY_SPR + i, ex - 8, ey - 8, ENEMY_TILE, 1 << 14, 0);
+        s32 dx = wrap_delta(e->x - px);
+        s32 dy = wrap_delta(e->y - py);
+        int ex = JX + ((cz * dx + sz * dy + (1 << 19)) >> 20);
+        int ey = JY + ((-sz * dx + cz * dy + (1 << 19)) >> 20);
+        draw_shadow(SHADOW_SPR + i, ex, ey, e->alt);
+        oam_set(ENEMY_SPR + i, ex - 8, ey - 8, ENEMY_TILE, ATTR1_SIZE_16, 1, 0);
     }
-    int v = score;   // 5-digit score, top-left
-    for (int i = 4; i >= 0; i--) {
-        int d = v % 10;
-        v /= 10;
-        int n = SCORE_SPR + i;
-        OAM[n * 4] = 4;
-        OAM[n * 4 + 1] = (u16)(4 + i * 9);
-        OAM[n * 4 + 2] = (u16)(DIGIT_TILE + d);
-    }
-    int h = health;   // health percent readout, top-right: NNN%
-    for (int i = 2; i >= 0; i--) {
-        int d = h % 10;
-        h /= 10;
-        int n = HEALTH_SPR + i;
-        OAM[n * 4] = 4;
-        OAM[n * 4 + 1] = (u16)(200 + i * 9);
-        OAM[n * 4 + 2] = (u16)(DIGIT_TILE + d);
-    }
-    int pn = HEALTH_SPR + 3;
-    OAM[pn * 4] = 4;
-    OAM[pn * 4 + 1] = 227;
-    OAM[pn * 4 + 2] = PCT_TILE;
-    int my = 140 - ((cam_alt * 112) >> 8);   // altitude marker slides the bar
-    OAM[MARK_SPR * 4] = (u16)(my & 0xFF);
-    OAM[MARK_SPR * 4 + 1] = 3;
-    OAM[MARK_SPR * 4 + 2] = MARK_TILE;
+
+    // HUD updates (only reformat digits when dirty).
+    if (score_dirty)  update_score_hud();
+    if (health_dirty) update_health_hud();
+
+    int my = 140 - ((p->alt * 112) >> 8);
+    oam_buf[MARK_SPR].attr0 = (u16)((u32)my & ATTR0_Y_MASK);
+}
+
+// Called immediately after VBlank starts: single 32-bit DMA3 copy (~288 cycles).
+void IWRAM_CODE game_commit_draw(void) {
+    dma3_copy32(OAM, oam_buf, (OAM_USED_COUNT * sizeof(ObjAttr)) / 4);
 }

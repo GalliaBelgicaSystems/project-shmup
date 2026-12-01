@@ -2,40 +2,81 @@
 #pragma once
 #include "gba.h"
 
-// Kenney terrain autotile set: tile ids (each = 2x2 GBA tiles),
-// shared BG palette. Generated, see tools/kenneyterrain.py.
+// Kenney terrain prefabs: each P_* is a designed 3x3 chunk of
+// Kenney tile ids; each T_* is a Kenney tile (4 GBA tiles).
+// Generated, see tools/kenneyterrain.py.
 
-#define T_GRASS_0 0
-#define T_GRASS_1 1
-#define T_SAND_0 2
-#define T_SAND_1 3
-#define T_WATER_0 4
-#define T_WATER_1 5
-#define T_DIRT_0 6
-#define T_DIRT_1 7
-#define T_TREE_0 8
-#define T_TREE_1 9
-#define T_SAND_BLOB 10
-#define T_DIRT_BLOB 11
-#define T_GSAND_N 12
-#define T_GSAND_E 13
-#define T_GSAND_S 14
-#define T_GSAND_W 15
-#define T_WSHORE_N 16
-#define T_WSHORE_E 17
-#define T_WSHORE_S 18
-#define T_WSHORE_W 19
-#define T_RGRASS_N 20
-#define T_RGRASS_E 21
-#define T_RGRASS_S 22
-#define T_RGRASS_W 23
-#define T_SHALLOW_WATER_0 24
-#define T_SHALLOW_WATER_1 25
-#define T_SHALLOW_WSHORE_N 26
-#define T_SHALLOW_WSHORE_E 27
-#define T_SHALLOW_WSHORE_S 28
-#define T_SHALLOW_WSHORE_W 29
-#define WORLD_TSET_NTILES 120
-#define WORLD_TPAL_N 21
+#define T_WATER_0 0
+#define T_WATER_1 1
+#define T_SHALLOW_WATER_0 2
+#define T_SHALLOW_WATER_1 3
+#define T_TREE_0 4
+#define T_TREE_1 5
+#define T_P_GRASS_ISLAND_0 6
+#define T_P_GRASS_ISLAND_1 7
+#define T_P_GRASS_ISLAND_2 8
+#define T_P_GRASS_ISLAND_3 9
+#define T_P_GRASS_ISLAND_4 10
+#define T_P_GRASS_ISLAND_5 11
+#define T_P_GRASS_ISLAND_6 12
+#define T_P_GRASS_ISLAND_7 13
+#define T_P_GRASS_ISLAND_8 14
+#define T_P_GRASS_POND_1 15
+#define T_P_GRASS_POND_2 16
+#define T_P_GRASS_POND_4 17
+#define T_P_GRASS_POND_5 18
+#define T_P_GRASS_POND_7 19
+#define T_P_GRASS_POND_8 20
+#define T_P_SAND_ISLAND_0 21
+#define T_P_SAND_ISLAND_1 22
+#define T_P_SAND_ISLAND_2 23
+#define T_P_SAND_ISLAND_3 24
+#define T_P_SAND_ISLAND_4 25
+#define T_P_SAND_ISLAND_5 26
+#define T_P_SAND_ISLAND_6 27
+#define T_P_SAND_ISLAND_7 28
+#define T_P_SAND_ISLAND_8 29
+#define T_P_SAND_POND_1 30
+#define T_P_SAND_POND_2 31
+#define T_P_SAND_POND_4 32
+#define T_P_SAND_POND_5 33
+#define T_P_SAND_POND_7 34
+#define T_P_SAND_POND_8 35
+#define T_M_P_GRASS_ISLAND_2 36
+#define T_M_P_GRASS_ISLAND_1 37
+#define T_M_P_GRASS_ISLAND_0 38
+#define T_M_P_GRASS_ISLAND_5 39
+#define T_M_P_GRASS_ISLAND_4 40
+#define T_M_P_GRASS_ISLAND_3 41
+#define T_M_P_GRASS_ISLAND_8 42
+#define T_M_P_GRASS_ISLAND_7 43
+#define T_M_P_GRASS_ISLAND_6 44
+#define T_M_P_SAND_ISLAND_2 45
+#define T_M_P_SAND_ISLAND_1 46
+#define T_M_P_SAND_ISLAND_0 47
+#define T_M_P_SAND_ISLAND_5 48
+#define T_M_P_SAND_ISLAND_4 49
+#define T_M_P_SAND_ISLAND_3 50
+#define T_M_P_SAND_ISLAND_8 51
+#define T_M_P_SAND_ISLAND_7 52
+#define T_M_P_SAND_ISLAND_6 53
+#define T_M_TREE_1 54
+#define T_M_TREE_0 55
+
+#define PREFAB_W 3
+#define PREFAB_H 3
+#define PREFAB_COUNT 8
+
+#define P_GRASS_ISLAND 0
+#define P_GRASS_POND 1
+#define P_SAND_ISLAND 2
+#define P_SAND_POND 3
+#define P_FOREST_ISLAND 4
+#define P_GRASS_ISLAND_M 5
+#define P_SAND_ISLAND_M 6
+#define P_FOREST_ISLAND_M 7
+#define WORLD_TSET_NTILES 224
+#define WORLD_TPAL_N 19
 extern const u16 WORLD_TPAL[WORLD_TPAL_N];
 extern const u16 WORLD_TSET[WORLD_TSET_NTILES * 32];
+extern const u8 WORLD_PREFABS[PREFAB_COUNT][PREFAB_W * PREFAB_H];

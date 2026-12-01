@@ -120,9 +120,9 @@ static void update(void) {
 static void apply(void) {
     // background: screen up points along camYaw, and the jet's world position lands on (JX, JY)
     s32 c = icos(camYaw), s = isin(camYaw);
-    int zf = alt_zoom(alt);               // 8.8 fixed, 256 = 1x
-    s32 pa = (c * 256) / zf, pb = -(s * 256) / zf;
-    s32 pc = (s * 256) / zf, pd = (c * 256) / zf;
+    int zf = alt_zoom(alt);               // 8.8 fixed, 256 = 1x, grows with altitude
+    s32 pa = (c * zf) >> 8, pb = -(s * zf) >> 8;   // larger entries = more
+    s32 pc = (s * zf) >> 8, pd = (c * zf) >> 8;    // world per pixel = zoom out
     REG_BG2PA = (s16)pa;  REG_BG2PB = (s16)pb;
     REG_BG2PC = (s16)pc;  REG_BG2PD = (s16)pd;
     REG_BG2X = px - (pa * JX - pb * JY);

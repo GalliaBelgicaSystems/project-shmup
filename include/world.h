@@ -12,10 +12,10 @@
 #define WORLD_W_SUB (WORLD_W_PX << 8)
 
 // With exported data (include/world_data.h) the world is the web scene's
-// at half scale. Without it, world_init builds Kenney terrain: a 64x64
-// logical grid of 16px cells, value-noise materials with autotiled borders
-// (see tools/kenneyterrain.py). Materials: 0 deep, 1 shallow, 2 sand,
-// 3 grass, 4 trees, 5 rock (no snow in the Kenney set).
+// at half scale. Without it, world_init uses hash-based materials over the
+// 6144x6144 grid (water/sand/grass/forest, coast tiles from the Kenney
+// prefabs in tools/kenneyterrain.py). Materials: see include/world_tiles.h
+// (MAT_WATER/MAT_SAND/MAT_GRASS/MAT_FOREST).
 #if __has_include("world_data.h")
 #include "world_data.h"
 #define HAVE_WORLD_DATA 1

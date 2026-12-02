@@ -95,16 +95,13 @@ Ships, bullets and terrain: [Kenney Pixel Shmup](https://kenney.nl/assets/pixel-
 (CC0 — free to use, no permission needed; `assets/kenney/License.txt`).
 Player = blue jet, enemies = red jets, bullets = yellow bolts, all sharing
 one 15-colour sprite palette built by `tools/kenney2gba.py`. The ground is a
-prefab world built by `tools/kenneyterrain.py`: designed 3x3 chunks copied
-verbatim from the sheet (grass island, grass pond, sand island, sand pond,
-forest island, plus horizontal mirrors). `world.c` stamps their *materials*
-in overlapping clusters — 6 large continents, 30 medium islands, 45 small
-islets, 12 lakes — then resolves each cell to a coast/interior tile using
-an edge table derived from the prefabs. Coastlines are coherent, trees are
-scattered, land covers ~31% of the 64x64 logical grid of 16px cells. 56
-Kenney tiles = 224 of 256 GBA charblock tiles, 19 BG colours. No snow in
-the set — dropped. Road/house tiles are not used in this pass. Digits and
-life pips are still procedural.
+hash-based world: every cell material is a deterministic hash of (x, y,
+seed) over the 6144x6144 grid (no storage), resolved on demand into a
+sliding VRAM window. Coast/interior tiles come from the Kenney prefab edge
+table (`tools/kenneyterrain.py`). Coastlines are coherent, trees are
+scattered. 56 Kenney tiles = 224 of 256 GBA charblock tiles, 19 BG colours.
+No snow in the set — dropped. Road/house tiles are not used in this pass.
+Digits and life pips are still procedural.
 
 ## Missing data (not in this repo)
 

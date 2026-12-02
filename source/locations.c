@@ -14,13 +14,11 @@ static inline u32 loc_mix(u32 h) {
     return h;
 }
 
-// Fold a hash into the land-search band [64, WORLD_CELLS-64).
+// Uniform fold of a hash into the land-search band [64, WORLD_CELLS-64).
+// Multiply-shift range reduction: (hi * 5952) >> 16 is uniform to <0.1%
+// (65536 = 11*5952 + 64), division-free, boot-time only anyway.
 static inline int fold_band(u32 h) {
-    int v = 64 + (int)(h & 8191u); // 64..8255
-    if (v >= WORLD_CELLS - 64) {
-        v -= (WORLD_CELLS - 128);  // mild fold bias, fine for placement
-    }
-    return v;
+    return 64 + (int)(((h >> 16) * (u32)(WORLD_CELLS - 128)) >> 16);
 }
 
 void locations_init(u32 seed) {
@@ -29,8 +27,19 @@ void locations_init(u32 seed) {
     for (int i = 0; i < MAX_LOCATIONS; i++) {
         u32 h1 = loc_mix(seed ^ ((u32)i * 0x9e3779b1u));
         u32 h2 = loc_mix(h1 ^ 0xc2b2ae35u);
-        int bx = fold_band(h1 >> 7);
-        int by = fold_band(h2 >> 7);
+        int bx, by;
+        if (i == 0) {
+            // Starter garage: nearest land to world centre (player spawn).
+            bx = WORLD_CELLS / 2;
+            by = WORLD_CELLS / 2;
+        } else if (i == 1) {
+            // Starter base: near spawn so there is somewhere to return to.
+            bx = WORLD_CELLS / 2 + 48;
+            by = WORLD_CELLS / 2 - 32;
+        } else {
+            bx = fold_band(h1);
+            by = fold_band(h2);
+        }
         // Probe outward for a land cell (sea sites stay at sea: wrecks,
         // ports and caches at sea are valid flavour, not failures).
         int cx = bx, cy = by;
@@ -49,8 +58,12 @@ void locations_init(u32 seed) {
         }
         locs[i].cx = (u16)cx;
         locs[i].cy = (u16)cy;
-        if ((i & 15) == 0) {
-            locs[i].type = LOC_GARAGE; // 4 spread garages (i = 0,16,32,48)
+        if (i == 0) {
+            locs[i].type = LOC_GARAGE; // starter garage at spawn
+        } else if (i == 1) {
+            locs[i].type = LOC_BASE;   // starter base near spawn
+        } else if ((i & 15) == 0) {
+            locs[i].type = LOC_GARAGE; // 3 more spread garages (16,32,48)
         } else {
             // 1..6 spread over the remaining types (mult+shift, no division).
             locs[i].type = (u8)(1 + (int)(((h2 >> 24) * 6u) >> 8));

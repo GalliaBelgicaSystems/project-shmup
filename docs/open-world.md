@@ -32,11 +32,14 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   yellow markers. START/B resumes.
 
 ### Locations foundation (`include/locations.h`, `source/locations.c`)
-- 64 seed-deterministic sites: 4 spread GARAGEs + BASE/BUNKER/WRECK/CACHE/
-  PORT/OUTPOST, stable index IDs, discovered/looted flags, faction owner
+- 64 seed-deterministic sites, uniform placement, stable index IDs:
+  starter GARAGE at spawn + starter BASE nearby + spread garages/bunkers/
+  wrecks/caches/ports/outposts. Discovered/looted flags, faction owner
   field reserved for factions/wanted, plain structs ready for `save.c`.
-- Fly-over discovery (96px) with `DISCOVERED X` toast; garage proximity
-  (64px) repairs +1 HP/s. Roguelite death wipes run incl. discovery.
+- Fly-over discovery (96px) with toast (`GARAGE FLY LOW` for garages);
+  garage proximity (64px) repairs +1 HP/s but only while hovering low
+  (alt < 64; landing arrives with the garage interface). Roguelite death
+  wipes run incl. discovery (new-game-vs-retry split parked).
 
 ## 2. MISSING (vision gap)
 

@@ -852,15 +852,23 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
             if (ax * ax + ay * ay >= (96u << 8) * (96u << 8)) continue;
             if (!(Lc->flags & LOC_FLAG_DISCOVERED)) {
                 locations_set_discovered(i);
+                // Garages tell you the rule up front: repair needs low hover.
                 static const char DPRE[] = { 'D','I','S','C','O','V','E','R','E','D',' ' };
+                static const char GHDR[] = { 'G','A','R','A','G','E',' ','F','L','Y',' ','L','O','W' };
                 int tn = 0;
-                for (int k = 0; k < 11 && tn < 23; k++) toast_buf[tn++] = DPRE[k];
-                const char *nm = location_type_name(Lc->type);
-                while (*nm && tn < 23) toast_buf[tn++] = *nm++;
+                if (Lc->type == LOC_GARAGE) {
+                    for (int k = 0; k < 14 && tn < 23; k++) toast_buf[tn++] = GHDR[k];
+                } else {
+                    for (int k = 0; k < 11 && tn < 23; k++) toast_buf[tn++] = DPRE[k];
+                    const char *nm = location_type_name(Lc->type);
+                    while (*nm && tn < 23) toast_buf[tn++] = *nm++;
+                }
                 toast_buf[tn] = 0;
                 toast_timer = 150;
             }
-            if (Lc->type == LOC_GARAGE &&
+            // Garage repair needs a low hover (landing comes with the
+            // garage interface); high fly-bys don't count.
+            if (Lc->type == LOC_GARAGE && p->alt < 64 &&
                 ax * ax + ay * ay < (64u << 8) * (64u << 8)) {
                 near_garage = 1;
             }

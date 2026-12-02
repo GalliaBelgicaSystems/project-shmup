@@ -4,10 +4,11 @@ Status: **design only — no code change**. This doc proposes an equipment /
 capacity system for the jet: loot drops from drones, build-defining slots,
 and how it fits the GBA constraints of this project.
 
-Decided (per feedback):
-- **Pause = equipment screen**: START pauses mid-level, swap weapon / armor /
-  passives there.
-- **Roguelite death**: dying wipes the run (build + cargo + level back to 1).
+Decided (per feedback, updated for sandbox):
+- **Garage = equipment screen**: hover low at a garage, press A to open the
+  service panel, swap weapon / armor / passives there. START pause is the
+  map screen, not equipment.
+- **Roguelite death**: dying wipes the run (build + cargo back to starter kit).
   May change in the future (save / keep-build), but v1 = full restart.
 
 ## 1. Goals
@@ -18,20 +19,23 @@ Decided (per feedback):
 - Pause anytime to inspect and re-equip — the build screen IS the pause menu.
 - Death ends the run (roguelite): tension on every hit, no save-scumming v1.
 - Must fit the existing game: 60 fps, zero-division frame loop, ~128 OBJ
-  sprites, 8x8 text banners, 3-2-1-GO level flow, FINISHED stats screen.
+  sprites, 8x8 text banners, free-sandbox flow (no levels, no FINISHED screen).
 - Keep the skill-based core (dodge by turning / altitude, aim with L/R):
   equipment modifies, never auto-plays.
 
-## 2. Current systems this builds on (as of 327f213)
+## 2. Current systems this builds on (sandbox, garage panel ships)
 
-- Weapons: STRAIGHT bolts vs 3-way SPREAD (SELECT toggles), autofire builds.
-- Health 100, −10 per bolt hit, heal crates (+25, 5 per map, 20 s respawn).
-- Levels: 15 kills clear a map → LEVEL FINISHED (PRECISION / TIME / PICKUPS),
-  A continues with a new seeded map + palette tint.
-- START today = restart after game over only. Proposal below rebinds it:
-  START during play = pause / equipment screen; START on game-over = restart.
+- Weapons: STRAIGHT bolts vs 3-way SPREAD (SELECT toggles, garage LEFT/RIGHT
+  also swaps), autofire builds.
+- Health 100, −10 per bolt hit, heal crates (+25, 5 near player, 20 s respawn).
+- Free sandbox: no levels, no kill gates — drones spawn endlessly (max 3).
+- START during play = pause map screen; A low-hover at a garage = garage
+  service panel (repair + weapon swap); START on game-over = restart.
 - Enemies: max 3 at once, orbit the player, match altitude, red bolts.
-- Text: OBJ 8x8 font (A–Z, 0–9, `%`, `:`, `!`, `.`), banner pool sprites 71–127.
+- Text: OBJ 8x8 font (A–Z, 0–9, `%`, `:`, `!`, `.`), banner pool sprites 84–127.
+- OAM policy: fixed 128-slot layout, screens reuse slots (pause borrows
+  21–29 + 71–127 for map/text, garage borrows the same range for its
+  panel; HUD redraws on exit via score_dirty/health_dirty).
 
 ## 3. Slots & capacity (proposal)
 
@@ -41,10 +45,10 @@ The plane gets **3 slot kinds** + a capacity budget:
 |------|-------|-----------------|
 | Weapon | 1 | The gun the plane fires (replaces STRAIGHT/SPREAD toggle) |
 | Armor (hull) | 1 | HP pool, damage reduction, altitude behavior |
-| Passive | 2 (unlock 2nd at level 3) | Small engines, magnets, scanners, repair bots |
+| Passive | 2 | Small engines, magnets, scanners, repair bots |
 
 Capacity rule: each item has a **cost** (1–3); the plane has **capacity 4**
-(5 after level 2 FINISHED — a tiny progression reward). Total equipped cost
+(fixed for v1 — no level unlocks in the sandbox). Total equipped cost
 must fit. Rarity does NOT cost extra; rarity = bigger numbers / extra perk.
 
 ```
@@ -52,7 +56,7 @@ capacity:  ●●●●○  (4 used of 5)
 [WEAPON  Scatter Mk.II .... cost 2]
 [ARMOR   Light Alloy ...... cost 1]
 [PASSIVE Magnet Coil ...... cost 1]
-[PASSIVE ---------- empty slot (unlocks L3) ]
+[PASSIVE ---------- empty slot ]
 ```
 
 Why capacity and not just slots: lets a "2 big items" vs "4 small items"
@@ -72,8 +76,8 @@ Starting kit (every run): `Straight Mk.I` (cost 1) + `Standard Plate`
   (e.g. "Scatter Mk.II"). A toast banner names it (`+ SCATTER MK.II`).
 - Overflow: plane carries max **8 unequipped items in cargo**; new loot past
   that is auto-salvaged into score (+25 common / +75 magic / +200 rare).
-- Boss-ish source: every 3rd level's last kill is a **guaranteed rare**
-  ("ace drone" — tint one drone gold, +50% speed, same HP).
+- Ace-drone source (sandbox): an occasional gold-tinted drone (+50% speed,
+  same HP) is a **guaranteed rare** drop. Spawns on a long timer, not per level.
 
 ## 5. Item pools (first-pass content, ~24 items)
 
@@ -127,19 +131,18 @@ dies) or **stagger** (drones miss their next volley). No HP bloat on drones.
 
 ### 7.1 Opening / closing pause
 
-- Press **START during play** → freeze simulation (enemies, bullets, timers,
-  level_time all stop), dim is N/A on GBA so instead: hide world action
-  sprites, show the equipment panel full-screen-center.
+- Press **START during play** → freeze simulation (enemies, bullets, timers
+  all stop), hide world action sprites, show the pause map panel.
 - Press **START again (or B)** → resume instantly, no state change.
-- SELECT inside pause still cycles nothing (reserved); weapon swap is done
-  via the panel, not the old SELECT toggle (toggle retired once loot exists).
+- Equipment lives in the **garage panel** (A at a garage, low hover), not in
+  pause. SELECT in play still cycles weapons (retire once loot exists).
 - Toast queue (`+ SCATTER MK.II`) is suppressed while paused; pending toasts
   show after resume.
 
 ### 7.2 Panel layout (all text via existing 8x8 font + banner pool)
 
 ```
-PAUSED . EQUIPMENT        <- header line
+GARAGE . EQUIPMENT        <- header line (pause header is PAUSED . MAP)
 CAP ●●●●○  4/5            <- capacity pips (text dots, no new tiles)
 >WEAPON  SCATTER MK.II *2  <- cursor row, * = magic, ** = rare, 2 = cost
  ARMOR   LIGHT ALLOY  1
@@ -149,58 +152,58 @@ CARGO 5/8                 <- unequipped list, scrolls
  START RESUME . B DROP     <- footer hints
 ```
 
-- Rows: WEAPON, ARMOR, PASS 1, PASS 2 (locked until L3 shows `----------`),
-  then CARGO list below. `UP/DOWN` moves cursor, `LEFT/RIGHT` cycles which
-  cargo item is previewed for that row, `A` equips (if capacity fits —
-  else an `OVERLOAD` flash line, no swap), `B` drops/salvages the hovered
-  cargo item for score.
+- Rows: WEAPON, ARMOR, PASS 1, PASS 2, then CARGO list below.
+  `UP/DOWN` moves cursor, `LEFT/RIGHT` cycles which cargo item is previewed
+  for that row, `A` equips (if capacity fits — else an `OVERLOAD` flash line,
+  no swap), `B` drops/salvages the hovered cargo item for score.
 - Item icons: recolored bullet/crate tiles (no new art v1); rarity shown by
   `*` / `**` suffix (single OBJ palette limitation).
 - Stats preview: one line under cursor, e.g. `DMG 1 . FAN 3 . SPD +10%` —
   fixed short tokens, letters + digits only (fits current font).
 
-### 7.3 Hangar (between levels) = same panel, different header
+### 7.3 Garage panel = pause panel, different header
 
-- FINISHED → `A` → **HANGAR** (same equipment UI, header `HANGAR . LEVEL 2`).
-  Player MUST press `A` (confirm) to launch next INTRO; START also confirms.
-- This keeps one code path: `ST_PAUSE` and `ST_HANGAR` share the draw/input
-  code, only the backdrop differs (frozen battlefield vs stats screen).
+- Garage (`ST_GARAGE`) reuses the pause draw/input code path with a
+  different header (`GARAGE` vs `PAUSED`): same text pool slots 71–127,
+  same borrowed HUD range 21–29, same B/START-to-exit.
+- v1 garage rows: REPAIR + WEAPON (ships now); ARMOR / PASS rows are
+  placeholders until loot (step 2) fills them.
 
-### 7.4 HUD + FINISHED additions
+### 7.4 HUD additions (no FINISHED screen in sandbox)
 
 - **HUD:** weapon icons row already exists (1 vs 3 pips). Extend: armor =
   small shield pip next to health; passives = 2 dots under score.
-- **FINISHED screen:** add `LOOT 2` next to PICKUPS, and best item found
-  (`BEST SCATTER MK.II *`).
+- **Garage panel:** add `LOOT n` + best item found (`BEST SCATTER MK.II *`)
+  lines once loot ships (step 2).
 
 ## 8. Balance targets (tunable, division-free friendly)
 
-- Time-to-clear L1 (~15 kills): 90–120 s unoptimized, 60–75 s good build.
-- Damage taken per level: 2–4 hits average → heals + armor matter, no
+- Sandbox pacing (no clear timer): a casual sortie is 90–120 s between
+  garage visits; a good build stretches that ~30% further.
+- Damage taken per sortie: 2–4 hits average → heals + armor matter, no
   one-shot frustration (bulwark halves worst case).
-- Drop economy: ~2.5 drops/level average (15 kills × ~17%); cargo 8 means
-  a salvage decision roughly every 3 levels.
-- Power ceiling: best build clears ~30% faster than commons-only; drones
-  scale +5% speed per level to keep pressure (existing SPAWN_CAP stays 3).
+- Drop economy: ~17% per kill (~1 drop per 6 kills); cargo 8 means a salvage
+  decision roughly every 45–50 kills.
+- Power ceiling: best build kills ~30% faster than commons-only; no per-level
+  enemy scaling in v1 (existing SPAWN_CAP stays 3).
 
 ## 9. Death = roguelite restart (decided v1)
 
 - Dying (HP 0) → GAME OVER screen → START wipes **everything**: equipped
-  build, cargo, score, level → fresh run at LEVEL 1 with the starting kit.
+  build, cargo, score → fresh run with the starting kit.
 - No SRAM save, no build codes, no keep-equipped in v1. Rationale: pausing
   to re-equip mid-run is already the strategic layer; death must have teeth.
 - Future (explicitly parked): half-cargo keep, SRAM save (`jet.sav`), or
   12-char build-code password. Revisit only after pause-equip screen ships.
-- Kill stats (PRECISION / TIME / PICKUPS per level) still show on FINISHED
-  during the run; lifetime-run totals show on GAME OVER
+- Lifetime-run totals show on GAME OVER
   (`KILLS 47 . LOOT 6 . BEST SCATTER MK.II *`).
 
 ## 10. Implementation sketch (for later, not this doc's change)
 
 - `item_defs.h`: ~24 `ItemDef { slot, cost, rarity weights, behavior fn id }`.
 - `loot.c`: drop roll on kill, crate entity (reuse pickup arrays + tint),
-  toast queue, pause/hangar states (`ST_PAUSE` freezes update, shares draw
-  with `ST_HANGAR` between FINISHED and INTRO).
+  toast queue, garage/pause states (`ST_GARAGE` shares draw with `ST_PAUSED`,
+  both freeze update and borrow the same OAM ranges).
 - `build.c`: equipped[4], cargo[8], capacity check, stat aggregation
   (all integer, precomputed on equip — zero per-frame division).
 - Frame-loop impact: bullet fire path reads cached weapon def; collision
@@ -214,8 +217,8 @@ CARGO 5/8                 <- unequipped list, scrolls
 1. ~~Weapon as loot vs SELECT toggle~~ → decided: loot replaces toggle.
 2. Heal crates vs loot crates sharing the 5-pickup renderer: separate spawn
    budget or shared? (Recommend shared cap 6, heals keep priority.)
-3. Second passive slot at L3 vs capacity 5 at L2 — both, or pick one
-   progression axis for v1? (Current: both, staggered; cut if UI overflows.)
+3. ~~Second passive slot at L3 vs capacity 5 at L2~~ → cut for sandbox v1:
+   both passive slots open, capacity fixed at 4 (no level unlocks).
 4. ~~Permadeath vs keep-build~~ → decided v1: full wipe (roguelite).
 5. Sound: no audio driver yet — pickup toast silent, or blip via REG_SOUND?
    (Out of scope for this doc.)

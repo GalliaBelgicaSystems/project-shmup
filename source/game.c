@@ -77,8 +77,23 @@
 // ── Free sandbox flow: no missions, no kill gates. Endless play on one
 // finite huge world; enemies spawn forever (SPAWN_CAP at a time).
 // START pauses to an equipment/map screen (ST_PAUSED) with a red you-dot.
+// A near a garage (low hover) opens the garage panel (ST_GARAGE).
+//
+// OAM budget (all 128 slots, fixed layout, reused between screens):
+//   0 jet, 1..12 player bolts, 13..20 enemies, 21..25 score, 26..29 health,
+//   30..45 enemy bolts, 46..60 altitude bar, 61 marker, 62..69 shadows,
+//   70 player shadow, 71..73 weapon pips, 74..78 pickups, 79..83 arrows,
+//   84..127 text pool. Pause borrows 21..29 for map markers + 71..127 for
+//   map/text; garage borrows 21..29 (hidden) + 71..127 for its panel.
+// Rule: a screen that borrows HUD slots hides them and flags the HUD dirty
+// on exit so score/health redraw (BAR/MARK are never borrowed: BAR is
+// write-once and would not restore).
 #define ST_PLAY            1
 #define ST_PAUSED          3
+#define ST_GARAGE          4
+// Garage interaction range (px) and ceiling: low hover, landing later.
+#define GARAGE_RANGE_SQ    (48 * 48)
+#define GARAGE_MAX_ALT     64
 // Minimap: 9x5 OBJ tiles (72x40 px) + 1 red-dot tile, drawn on pause.
 // All inside slots 71..127 so resume is safe (weapon/pickup/arrow slots
 // are rewritten in play, 84..127 hidden). Dot MUST use the lowest slot:
@@ -164,6 +179,7 @@ static int heal_tick;        // garage repair throttle counter
 static u8 mark_x[9];         // pause-map location markers (screen px)
 static u8 mark_y[9];
 static int mark_n;
+static int gar_row;          // garage panel cursor (0 repair, 1 weapon)
 
 static u32 score;
 static int health;
@@ -395,6 +411,7 @@ void game_build_map_tiles(s32 px, s32 py);
 static int map_zoom = 1;
 static int map_view_ox, map_view_oy;
 static int map_dot_x, map_dot_y;
+static int near_garage(s32 px, s32 py, int alt);
 
 static void tint_level_palette(int lvl) {
     // New palette per map: small per-channel shifts on BG slots 1..31, clamped.
@@ -461,6 +478,7 @@ static void clear_field(void) {
     toast_buf[0] = 0;
     heal_tick = 0;
     mark_n = 0;
+    gar_row = 0;
     state = ST_PLAY;
 }
 
@@ -795,6 +813,44 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         game_build_map_tiles(p->px, p->py);
         return 0;
     }
+    if (state == ST_PLAY && (keys & KEY_A) && !(prev_keys & KEY_A) &&
+        near_garage(p->px, p->py, p->alt)) {
+        // Enter garage: low hover at a garage site opens the panel.
+        state = ST_GARAGE;
+        gar_row = 0;
+        prev_keys = keys;
+        return 0;
+    }
+    if (state == ST_GARAGE) {
+        // Garage panel: UP/DOWN cursor, LEFT/RIGHT switches weapon,
+        // A repairs to full on the repair row, B/START leaves.
+        if ((keys & KEY_UP) && !(prev_keys & KEY_UP)) {
+            if (gar_row > 0) gar_row--;
+        }
+        if ((keys & KEY_DOWN) && !(prev_keys & KEY_DOWN)) {
+            if (gar_row < 1) gar_row++;
+        }
+        if ((keys & KEY_LEFT) && !(prev_keys & KEY_LEFT)) {
+            weapon = WEAPON_STRAIGHT;
+        }
+        if ((keys & KEY_RIGHT) && !(prev_keys & KEY_RIGHT)) {
+            weapon = WEAPON_SPREAD;
+        }
+        if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
+            if (gar_row == 0 && health < 100) {
+                health = 100;
+                health_dirty = 1;
+            }
+        }
+        if (((keys & KEY_B) && !(prev_keys & KEY_B)) ||
+            ((keys & KEY_START) && !(prev_keys & KEY_START))) {
+            state = ST_PLAY;
+            score_dirty = 1;  // garage borrowed score/health sprites
+            health_dirty = 1;
+        }
+        prev_keys = keys;
+        return 0;
+    }
     // SELECT cycles weapon on press edge.
     if ((keys & KEY_SELECT) && !(prev_keys & KEY_SELECT)) {
         weapon++;
@@ -1028,6 +1084,23 @@ static inline int map_zoom_step(int z) {
     return 160; // whole 6144-cell world fits: 96*160 x 40*160
 }
 
+// Garage in interaction range: any garage within 48px at low hover.
+static inline int near_garage(s32 px, s32 py, int alt) {
+    if (alt >= GARAGE_MAX_ALT) return 0;
+    int n = locations_count();
+    for (int i = 0; i < n; i++) {
+        const Location *Lc = locations_get(i);
+        if (Lc->type != LOC_GARAGE) continue;
+        s32 dx = px - (((s32)Lc->cx << 12) + (8 << 8));
+        s32 dy = py - (((s32)Lc->cy << 12) + (8 << 8));
+        u32 ax = (u32)(dx < 0 ? -dx : dx);
+        u32 ay = (u32)(dy < 0 ? -dy : dy);
+        if (ax > (48u << 8) || ay > (48u << 8)) continue;
+        if (ax * ax + ay * ay < (48u << 8) * (48u << 8)) return 1;
+    }
+    return 0;
+}
+
 // Division-free: how many whole steps fit in v (v >= 0).
 static inline int div_step(int v, int step) {
     int q = 0;
@@ -1138,10 +1211,11 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     draw_shadow(PLAYER_SHADOW_SPR, JX, JY, p->alt);
 
     int paused = (state == ST_PAUSED) && !over;
-    // stats_hide: gameplay sprites hidden while paused (slots reused).
-    int stats_hide = paused;
+    int garage = (state == ST_GARAGE) && !over;
+    // stats_hide: gameplay sprites hidden while paused/in garage (slots reused).
+    int stats_hide = paused || garage;
 
-    // Player bullets (hidden on the FINISHED stats / pause map screens).
+    // Player bullets (hidden on pause map / garage panel).
     if (stats_hide) {
         hide_sprites(BULLET_SPR, BULLET_SPR + MAX_BULLETS);
     }
@@ -1178,7 +1252,7 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     }
 
     // Heal pickups: on-screen crate, off-screen clamped rotating arrow.
-    // (slots reused for FINISHED stats / pause text, so hidden there).
+    // (slots reused for pause / garage text, so hidden there).
     if (stats_hide) {
         hide_sprites(PICKUP_SPR, ARROW_SPR + MAX_PICKUPS);
     }
@@ -1243,7 +1317,7 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     if (health_dirty) update_health_hud();
 
     // Weapon indicator (top-centre): 1 bullet icon = straight, 3 = spread.
-    // Hidden on FINISHED / pause (slots reused for stats / pause text).
+    // Hidden on pause / garage (slots reused for map / panel text).
     if (!stats_hide) {
         if (weapon == WEAPON_SPREAD) {
             oam_set(WEAPON_SPR + 0, 108, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
@@ -1299,6 +1373,31 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         } else {
             hide_sprites(MAP_HINT_SPR, 128);
         }
+    } else if (garage) {
+        // Garage service panel (text only, slots 71..127; score/health in
+        // 21..29 hidden, restored on exit). Repair row, weapon row
+        // (LEFT/RIGHT switches), armor/pass placeholders for loot (step 2).
+        hide_sprites(SCORE_SPR, SCORE_SPR + 5);
+        hide_sprites(HEALTH_SPR, HEALTH_SPR + 4);
+        int s = draw_text_raw(71, 128, 120, 30, "GARAGE");
+        if (gar_row == 0) {
+            s = draw_text_raw(s, 128, 120, 48, ">REPAIR");
+        } else {
+            s = draw_text_raw(s, 128, 120, 48, " REPAIR");
+        }
+        if (weapon == WEAPON_STRAIGHT) {
+            s = draw_text_raw(s, 128, 120, 66,
+                              gar_row == 1 ? ">WPN STRAIGHT" : " WPN STRAIGHT");
+        } else {
+            s = draw_text_raw(s, 128, 120, 66,
+                              gar_row == 1 ? ">WPN SPREAD" : " WPN SPREAD");
+        }
+        s = draw_text_raw(s, 128, 120, 84, " ARMOR ....");
+        s = draw_text_raw(s, 128, 120, 100, " PASS .....");
+        if ((frame >> 4) & 1u) {
+            s = draw_text_raw(s, 128, 120, 118, "B BACK");
+        }
+        hide_sprites(s, 128);
     } else {
         // Free play: discovery toast (banner pool is idle here).
         if (toast_timer > 0) {

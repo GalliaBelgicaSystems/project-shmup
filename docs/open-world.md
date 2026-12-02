@@ -36,18 +36,35 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   starter GARAGE at spawn + starter BASE nearby + spread garages/bunkers/
   wrecks/caches/ports/outposts. Discovered/looted flags, faction owner
   field reserved for factions/wanted, plain structs ready for `save.c`.
-- Fly-over discovery (96px) with toast (`GARAGE FLY LOW` for garages);
-  garage proximity (64px) repairs +1 HP/s but only while hovering low
-  (alt < 64; landing arrives with the garage interface). Roguelite death
-  wipes run incl. discovery (new-game-vs-retry split parked).
+- Fly-over discovery (96px) with toast (`GARAGE FLY LOW` for garages,
+  `CACHE A LOOT` / `WRECK A LOOT` for loot sites); garage proximity
+  (64px) repairs +1 HP/s but only while hovering low (alt < 64).
+  Roguelite death wipes run incl. discovery (new-game-vs-retry split parked).
+
+### Garage panel (`ST_GARAGE` in `source/game.c`)
+- A at a garage (low hover, 48px) opens the service panel: REPAIR row
+  (A heals to max), weapon row (LEFT/RIGHT swaps once unlocked),
+  `CARGO n/8` count + `LOOT <last>` lines. B/START exits, HUD redraws.
+- SPREAD starts locked: SELECT and the garage weapon row do nothing until
+  the SCATTER cache loot unlocks it (loot makes progression real).
+
+### Fixed loot at CACHE/WRECK sites (step 2)
+- Unlooted CACHE/WRECK within 48px at low hover: A loots it, sets
+  `LOC_FLAG_LOOTED` (run-scoped, persists until death), toast `LOOT <name>`.
+- Stable identity per site index: CACHE cycles SCATTER/MAGNET/BELT/SALVAGE,
+  WRECK cycles PLATE/REPAIR/SALVAGE/SCATTER. Cargo holds 8, overflow
+  auto-salvages to score (+50). Effects: SCATTER unlocks + equips SPREAD,
+  PLATE +25 max HP (cap 150), MAGNET +pickup radius and +40 heal,
+  BELT +bullet range, SALVAGE +250 score, REPAIR full heal.
+- Zero extra OAM: no world loot sprites, loot reuses the text pool for
+  toasts and the garage panel lines (same borrow policy as pause/map).
 
 ## 2. MISSING (vision gap)
 
-### Garage menu — designed, not built
-- Landing at a garage only auto-repairs. No management UI yet: no refuel,
-  armour/weapon/radar/engine/special/utility slots, no prices, no cockpit
-  preview. The pause screen is the reserved home for it (`docs/equipment.md`
-  section 7 has the panel layout).
+### Garage menu — panel ships, services partial
+- Panel ships (repair + weapon swap + cargo/loot lines). Still missing:
+  refuel, armour/radar/engine/special/utility slots, prices, cockpit
+  preview, full `docs/equipment.md` equip-from-cargo UI.
 
 ### Missions — only one verb
 - No mission boards, no radio calls, no world-event triggers, no
@@ -55,10 +72,10 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   Missing: search/rescue, recovery, convoy interception, base assault,
   recon, escort, sabotage, bounty — plus multi-objective chains.
 
-### Loot + inventory — designed, not built
-- No drops from drones, no lootable wrecks/caches, no cargo, no rarity,
-  no perks, no 8-slot cargo, no salvage. `docs/equipment.md` sections 4-6
-  are the full item/rarity spec waiting for `loot.c` / `build.c`.
+### Loot + inventory — fixed caches ship, drops not started
+- Fixed CACHE/WRECK loot + 8-slot cargo + salvage ships (see above).
+  Still missing: drone drops, rarity/perks, equip-from-cargo loadouts.
+  `docs/equipment.md` sections 4-6 remain the full spec for that.
 
 ### Living sandbox — not started
 - No factions, no heat/wanted, no reputation, no patrols/convoys, no
@@ -79,8 +96,8 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
 
 ## 3. Suggested build order (next slices)
 
-1. Garage panel in pause (repair/refuel/equip using `docs/equipment.md` UI).
-2. Second loot source: weapon caches at CACHE/WRECK sites + 8-slot cargo.
+1. ~~Garage panel~~ ships (repair/weapon/cargo lines; refuel/equip next).
+2. ~~Fixed loot at CACHE/WRECK + 8-slot cargo~~ ships (drone drops next).
 3. Mission board at BASE sites: destroy/recon/recover contracts with rewards.
 4. Enemy variety tied to regions (patrols near BUNKERs, faster aces later).
 5. Factions + heat/wanted, then SRAM save.

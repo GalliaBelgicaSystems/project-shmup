@@ -37,4 +37,5 @@ void locations_init(u32 seed);   // deterministic placement for a run
 int  locations_count(void);
 const Location *locations_get(int i);
 void locations_set_discovered(int i);
+void locations_set_looted(int i);
 const char *location_type_name(u8 type);

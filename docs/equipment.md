@@ -1,8 +1,10 @@
 # Equipment & Loot Design (planes as looter-shooter builds)
 
-Status: **design only — no code change**. This doc proposes an equipment /
-capacity system for the jet: loot drops from drones, build-defining slots,
-and how it fits the GBA constraints of this project.
+Status: **partial — fixed CACHE/WRECK loot + garage panel ship** (step 2).
+This doc proposes the full equipment / capacity system: loot drops from
+drones, build-defining slots, and how it fits the GBA constraints.
+Shipping now: 6 fixed-cache items, 8-slot cargo, SPREAD unlock, PLATE max HP,
+MAGNET/BELT passives, SALVAGE/REPAIR consumables, garage cargo/loot lines.
 
 Decided (per feedback, updated for sandbox):
 - **Garage = equipment screen**: hover low at a garage, press A to open the

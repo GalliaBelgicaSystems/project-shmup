@@ -114,7 +114,7 @@
 #define MAP_Y0             58
 // L/R zoom: cells per map pixel (uniform, all even for shift taps).
 #define MAP_ZOOM_LEVELS    4
-#define HEAL_AMOUNT        25   // health per pickup, capped at 100
+#define HEAL_AMOUNT        25   // health per pickup, capped at max_hp
 #define PICKUP_RADIUS_SQ   (14 * 14)
 #define PICKUP_RESPAWN_FRAMES (20 * 60) // 20 seconds at 60 fps
 
@@ -180,6 +180,25 @@ static u8 mark_x[9];         // pause-map location markers (screen px)
 static u8 mark_y[9];
 static int mark_n;
 static int gar_row;          // garage panel cursor (0 repair, 1 weapon)
+// Step 2 loot (fixed CACHE/WRECK caches, run-scoped via LOC_FLAG_LOOTED).
+// Item ids are stable per site: CACHE cycles weapon-ish, WRECK survival-ish.
+#define LOOT_NONE    0
+#define LOOT_SCATTER 1   // unlocks SPREAD, auto-equips
+#define LOOT_PLATE   2   // +25 max HP (cap 150)
+#define LOOT_MAGNET  3   // +pickup radius
+#define LOOT_BELT    4   // +bullet range
+#define LOOT_SALVAGE 5   // +250 score
+#define LOOT_REPAIR  6   // full heal
+#define CARGO_MAX    8
+#define LOOT_MAX_HP  150
+static u8 cargo[CARGO_MAX];
+static int cargo_n;
+static int spread_unlocked;
+static int max_hp;
+static int has_magnet;
+static int has_belt;
+static int last_loot;
+static int loot_hint_cd;
 
 static u32 score;
 static int health;
@@ -412,6 +431,9 @@ static int map_zoom = 1;
 static int map_view_ox, map_view_oy;
 static int map_dot_x, map_dot_y;
 static int near_garage(s32 px, s32 py, int alt);
+static int near_lootable(s32 px, s32 py, int alt);
+static int loot_item_for(int loc_i);
+static const char *loot_name(int item);
 
 static void tint_level_palette(int lvl) {
     // New palette per map: small per-channel shifts on BG slots 1..31, clamped.
@@ -464,6 +486,7 @@ static void clear_field(void) {
     active_ebullets = 0;
     active_enemies = 0;
     score = 0;
+    max_hp = 100;
     health = 100;
     over = 0;
     invuln = 0;
@@ -472,6 +495,12 @@ static void clear_field(void) {
     score_dirty = 1;
     health_dirty = 1;
     weapon = WEAPON_STRAIGHT;
+    spread_unlocked = 0;   // SCATTER cache unlocks SPREAD (step 2 loot)
+    cargo_n = 0;
+    has_magnet = 0;
+    has_belt = 0;
+    last_loot = LOOT_NONE;
+    loot_hint_cd = 0;
     prev_keys = 0;
     locations_init(world_seed);
     toast_timer = 0;
@@ -570,7 +599,7 @@ static inline void fire_one_bullet(s32 px, s32 py, s32 yaw, int palt) {
         bullets[i].y = clamp_world(py - ((c * 5120) >> 8));
         bullets[i].vx = (s16)((s * BULLET_SPEED) >> 8);
         bullets[i].vy = (s16)(-((c * BULLET_SPEED) >> 8));
-        bullets[i].life = BULLET_LIFE;
+        bullets[i].life = (u8)(has_belt ? BULLET_LIFE + 30 : BULLET_LIFE);
         bullets[i].alt = (u8)palt;
         active_bullets++;
         return;
@@ -834,11 +863,11 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
             weapon = WEAPON_STRAIGHT;
         }
         if ((keys & KEY_RIGHT) && !(prev_keys & KEY_RIGHT)) {
-            weapon = WEAPON_SPREAD;
+            if (spread_unlocked) weapon = WEAPON_SPREAD;
         }
         if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
-            if (gar_row == 0 && health < 100) {
-                health = 100;
+            if (gar_row == 0 && health < max_hp) {
+                health = max_hp;
                 health_dirty = 1;
             }
         }
@@ -851,10 +880,69 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         prev_keys = keys;
         return 0;
     }
-    // SELECT cycles weapon on press edge.
+    // SELECT cycles weapon on press edge (SPREAD needs its cache loot).
     if ((keys & KEY_SELECT) && !(prev_keys & KEY_SELECT)) {
-        weapon++;
-        if (weapon >= WEAPON_COUNT) weapon = WEAPON_STRAIGHT;
+        if (spread_unlocked) {
+            weapon++;
+            if (weapon >= WEAPON_COUNT) weapon = WEAPON_STRAIGHT;
+        } else {
+            weapon = WEAPON_STRAIGHT;
+        }
+    }
+    // A loots an unlooted CACHE/WRECK at low hover (garage checked first).
+    if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
+        int li = near_lootable(p->px, p->py, p->alt);
+        if (li >= 0) {
+            int item = loot_item_for(li);
+            locations_set_looted(li);
+            locations_set_discovered(li);
+            last_loot = item;
+            if (cargo_n < CARGO_MAX) {
+                cargo[cargo_n++] = (u8)item;
+                if (item == LOOT_SCATTER) {
+                    spread_unlocked = 1;
+                    weapon = WEAPON_SPREAD;
+                } else if (item == LOOT_PLATE) {
+                    max_hp += 25;
+                    if (max_hp > LOOT_MAX_HP) max_hp = LOOT_MAX_HP;
+                    health += 25;
+                    if (health > max_hp) health = max_hp;
+                } else if (item == LOOT_MAGNET) {
+                    has_magnet = 1;
+                } else if (item == LOOT_BELT) {
+                    has_belt = 1;
+                } else if (item == LOOT_SALVAGE) {
+                    score += 250;
+                    if (score > MAX_SCORE) score = MAX_SCORE;
+                } else if (item == LOOT_REPAIR) {
+                    health = max_hp;
+                }
+                score_dirty = 1;
+                health_dirty = 1;
+            } else {
+                // Cargo full: auto-salvage to score (no storage, no loss).
+                score += 50;
+                if (score > MAX_SCORE) score = MAX_SCORE;
+                score_dirty = 1;
+            }
+            // Toast names the find (font-safe A-Z/space only).
+            {
+                static const char LPRE[] = { 'L','O','O','T',' ' };
+                int tn = 0;
+                for (int k = 0; k < 5 && tn < 23; k++) toast_buf[tn++] = LPRE[k];
+                if (cargo_n >= CARGO_MAX && item != LOOT_NONE) {
+                    static const char SV[] = { 'S','A','L','V','A','G','E','D' };
+                    for (int k = 0; k < 8 && tn < 23; k++) toast_buf[tn++] = SV[k];
+                } else {
+                    const char *nm = loot_name(item);
+                    while (*nm && tn < 23) toast_buf[tn++] = *nm++;
+                }
+                toast_buf[tn] = 0;
+                toast_timer = 150;
+            }
+            prev_keys = keys;
+            return 0;
+        }
     }
     if (cool) cool--;
 #ifdef AUTOFIRE
@@ -884,12 +972,14 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
             if ((u32)(dx + 13) > 26u) continue;
             s32 dy = (pickup_y[i] - p->py) >> 8;
             if ((u32)(dy + 13) > 26u) continue;
-            if (dx * dx + dy * dy < PICKUP_RADIUS_SQ) {
+            {
+                int pr2 = has_magnet ? (20 * 20) : PICKUP_RADIUS_SQ;
+                if (dx * dx + dy * dy >= pr2) continue;
                 pickup_active[i] = 0;
                 pickup_timer[i] = PICKUP_RESPAWN_FRAMES;
                 active_pickups--;
-                health += HEAL_AMOUNT;
-                if (health > 100) health = 100;
+                health += has_magnet ? HEAL_AMOUNT + 15 : HEAL_AMOUNT;
+                if (health > max_hp) health = max_hp;
                 health_dirty = 1;
             }
         }
@@ -909,11 +999,18 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
             if (!(Lc->flags & LOC_FLAG_DISCOVERED)) {
                 locations_set_discovered(i);
                 // Garages tell you the rule up front: repair needs low hover.
+                // Caches/wrecks teach A-to-loot at discovery time.
                 static const char DPRE[] = { 'D','I','S','C','O','V','E','R','E','D',' ' };
                 static const char GHDR[] = { 'G','A','R','A','G','E',' ','F','L','Y',' ','L','O','W' };
+                static const char CHDR[] = { 'C','A','C','H','E',' ','A',' ','L','O','O','T' };
+                static const char WHDR[] = { 'W','R','E','C','K',' ','A',' ','L','O','O','T' };
                 int tn = 0;
                 if (Lc->type == LOC_GARAGE) {
                     for (int k = 0; k < 14 && tn < 23; k++) toast_buf[tn++] = GHDR[k];
+                } else if (Lc->type == LOC_CACHE) {
+                    for (int k = 0; k < 12 && tn < 23; k++) toast_buf[tn++] = CHDR[k];
+                } else if (Lc->type == LOC_WRECK) {
+                    for (int k = 0; k < 11 && tn < 23; k++) toast_buf[tn++] = WHDR[k];
                 } else {
                     for (int k = 0; k < 11 && tn < 23; k++) toast_buf[tn++] = DPRE[k];
                     const char *nm = location_type_name(Lc->type);
@@ -932,7 +1029,7 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         if (near_garage) {
             if (++heal_tick >= 20) {
                 heal_tick = 0;
-                if (health < 100) {
+                if (health < max_hp) {
                     health++;
                     health_dirty = 1;
                 }
@@ -1099,6 +1196,57 @@ static inline int near_garage(s32 px, s32 py, int alt) {
         if (ax * ax + ay * ay < (48u << 8) * (48u << 8)) return 1;
     }
     return 0;
+}
+
+// Fixed loot identity: stable per site index (run seed is fixed at 7 for now,
+// so index-stable == run-stable). CACHE holds weapon-ish parts, WRECK holds
+// survival-ish parts. Other site types hold no loot.
+static int loot_item_for(int loc_i) {
+    const Location *Lc = locations_get(loc_i);
+    if (Lc->type == LOC_CACHE) {
+        static const u8 TAB[4] = { LOOT_SCATTER, LOOT_MAGNET, LOOT_BELT, LOOT_SALVAGE };
+        int k = loc_i & 3;
+        if (k < 0) k = 0;
+        return TAB[k];
+    }
+    if (Lc->type == LOC_WRECK) {
+        static const u8 TAB[4] = { LOOT_PLATE, LOOT_REPAIR, LOOT_SALVAGE, LOOT_SCATTER };
+        int k = loc_i & 3;
+        if (k < 0) k = 0;
+        return TAB[k];
+    }
+    return LOOT_NONE;
+}
+
+static const char *loot_name(int item) {
+    switch (item) {
+        case LOOT_SCATTER: return "SCATTER";
+        case LOOT_PLATE:   return "PLATE";
+        case LOOT_MAGNET:  return "MAGNET";
+        case LOOT_BELT:    return "BELT";
+        case LOOT_SALVAGE: return "SALVAGE";
+        case LOOT_REPAIR:  return "REPAIR";
+        default:           return "PART";
+    }
+}
+
+// Lootable site in A-range: unlooted CACHE/WRECK within 48px at low hover.
+// Returns the location index, or -1 when none is in range.
+static int near_lootable(s32 px, s32 py, int alt) {
+    if (alt >= GARAGE_MAX_ALT) return -1;
+    int n = locations_count();
+    for (int i = 0; i < n; i++) {
+        const Location *Lc = locations_get(i);
+        if (Lc->type != LOC_CACHE && Lc->type != LOC_WRECK) continue;
+        if (Lc->flags & LOC_FLAG_LOOTED) continue;
+        s32 dx = px - (((s32)Lc->cx << 12) + (8 << 8));
+        s32 dy = py - (((s32)Lc->cy << 12) + (8 << 8));
+        u32 ax = (u32)(dx < 0 ? -dx : dx);
+        u32 ay = (u32)(dy < 0 ? -dy : dy);
+        if (ax > (48u << 8) || ay > (48u << 8)) continue;
+        if (ax * ax + ay * ay < (48u << 8) * (48u << 8)) return i;
+    }
+    return -1;
 }
 
 // Division-free: how many whole steps fit in v (v >= 0).
@@ -1376,7 +1524,8 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     } else if (garage) {
         // Garage service panel (text only, slots 71..127; score/health in
         // 21..29 hidden, restored on exit). Repair row, weapon row
-        // (LEFT/RIGHT switches), armor/pass placeholders for loot (step 2).
+        // (LEFT/RIGHT switches, SPREAD needs its cache loot), cargo count
+        // + last-loot lines (step 2 loot). Total ~55 slots, fits 71..127.
         hide_sprites(SCORE_SPR, SCORE_SPR + 5);
         hide_sprites(HEALTH_SPR, HEALTH_SPR + 4);
         int s = draw_text_raw(71, 128, 120, 30, "GARAGE");
@@ -1385,15 +1534,38 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         } else {
             s = draw_text_raw(s, 128, 120, 48, " REPAIR");
         }
-        if (weapon == WEAPON_STRAIGHT) {
+        if (!spread_unlocked) {
+            s = draw_text_raw(s, 128, 120, 66,
+                              gar_row == 1 ? ">WPN LOCKED" : " WPN LOCKED");
+        } else if (weapon == WEAPON_STRAIGHT) {
             s = draw_text_raw(s, 128, 120, 66,
                               gar_row == 1 ? ">WPN STRAIGHT" : " WPN STRAIGHT");
         } else {
             s = draw_text_raw(s, 128, 120, 66,
                               gar_row == 1 ? ">WPN SPREAD" : " WPN SPREAD");
         }
-        s = draw_text_raw(s, 128, 120, 84, " ARMOR ....");
-        s = draw_text_raw(s, 128, 120, 100, " PASS .....");
+        {
+            char cl[11];
+            cl[0] = ' '; cl[1] = 'C'; cl[2] = 'A'; cl[3] = 'R'; cl[4] = 'G';
+            cl[5] = 'O'; cl[6] = ' ';
+            cl[7] = (char)('0' + (cargo_n > 9 ? 9 : cargo_n));
+            cl[8] = '/'; cl[9] = '8'; cl[10] = 0;
+            s = draw_text_raw(s, 128, 120, 84, cl);
+        }
+        {
+            char ll[24];
+            int ln = 0;
+            ll[ln++] = ' '; ll[ln++] = 'L'; ll[ln++] = 'O'; ll[ln++] = 'O'; ll[ln++] = 'T';
+            ll[ln++] = ' ';
+            if (last_loot == LOOT_NONE) {
+                ll[ln++] = '.'; ll[ln++] = '.'; ll[ln++] = '.'; ll[ln++] = '.';
+            } else {
+                const char *nm = loot_name(last_loot);
+                while (*nm && ln < 23) ll[ln++] = *nm++;
+            }
+            ll[ln] = 0;
+            s = draw_text_raw(s, 128, 120, 100, ll);
+        }
         if ((frame >> 4) & 1u) {
             s = draw_text_raw(s, 128, 120, 118, "B BACK");
         }

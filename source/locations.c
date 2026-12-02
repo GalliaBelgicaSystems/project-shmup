@@ -86,6 +86,10 @@ void locations_set_discovered(int i) {
     locs[i].flags |= LOC_FLAG_DISCOVERED;
 }
 
+void locations_set_looted(int i) {
+    locs[i].flags |= LOC_FLAG_LOOTED;
+}
+
 const char *location_type_name(u8 type) {
     switch (type) {
         case LOC_GARAGE:  return "GARAGE";

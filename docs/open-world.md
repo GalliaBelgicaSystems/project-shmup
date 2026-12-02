@@ -40,8 +40,14 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
 - Pause map paints land by owner (white/red/blue/green, water stays blue)
   and discovered-site markers match (yellow = free, faction colors = owned).
   Discovery toasts lead with color on owned ground (`RED BASE`).
-- Standing/reputation is global WANTED heat for now (no per-faction scores
-  yet); garage repair and board rewards are territory-independent.
+- Per-faction standing (-50..+50, RED/BLUE/GREEN; FREE tracks nothing):
+  any kill costs 10 with the victim's faction (`RED -10` toast on quiet
+  drone kills), completed contracts pay +10 with the giver's (`DONE RED +10`).
+  Below zero that faction's patrols spawn already aggroed (hostile on sight);
+  above zero its board contracts pay +50 (board shows `RW 350 RED +10`).
+  Global WANTED heat still fires on neutral kills; death wipes the slate.
+- Still missing: territory-dependent prices, faction HQ/airfields, standing
+  decay/forgiveness, de-aggro by outrunning.
 - Still missing: per-faction standing, territory-dependent prices/pay,
   faction patrol hostility by colors, HQ/airfields per territory.
 

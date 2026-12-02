@@ -186,6 +186,16 @@ typedef struct {
 static int heat;
 static int heat_tick;
 static int neutral_timer;
+// Per-faction standing (-50..+50, index by FACTION_*; 0 unused): kills cost
+// 10 with the victim's faction, completed contracts pay +10 with the giver's.
+// Below zero the faction's patrols spawn already aggroed (hostile on sight);
+// above zero its board contracts pay +50. Death wipes the slate.
+#define STAND_MIN -50
+#define STAND_MAX  50
+#define STAND_HIT  -10
+#define STAND_PAID  10
+#define STAND_BONUS 50
+static int standing[FACTION_COUNT];
 
 // ── State (IWRAM BSS)
 static ObjAttr oam_buf[128] __attribute__((aligned(4)));
@@ -482,6 +492,7 @@ static int near_base(s32 px, s32 py, int alt);
 static int near_lootable(s32 px, s32 py, int alt);
 static void board_make_offer(int giver);
 static void mission_pay(int reward);
+static int fmt_standing(char *dst, int v, int cap);
 static int loot_item_for(int loc_i);
 static const char *loot_name(int item);
 
@@ -565,6 +576,7 @@ static void clear_field(void) {
     heat = 0;
     heat_tick = 0;
     neutral_timer = NEUTRAL_EVERY;
+    for (int i = 0; i < FACTION_COUNT; i++) standing[i] = 0;
     prev_keys = 0;
     locations_init(world_seed);
     toast_timer = 0;
@@ -780,10 +792,16 @@ static inline void spawn_enemy(s32 px, s32 py) {
             e->alt = 0;
             e->orb = (u16)next_rand();
             e->kind = 1;
-            e->aggro = 0;
-            e->hp = 2;
             e->active = 1;
             e->fac = (u8)world_territory_owner((int)(e->x >> 12), (int)(e->y >> 12));
+            if (e->fac != FACTION_NEUTRAL && standing[e->fac] < 0) {
+                // Hated here: this faction's patrols open fire on sight.
+                e->aggro = 1;
+                e->hp = 1;
+            } else {
+                e->aggro = 0;
+                e->hp = 2;
+            }
             {
                 s32 a2 = (s32)((next_rand() & 255u) << 8);
                 s32 tx = e->x + ((isin(a2) * 51200) >> 8);
@@ -931,6 +949,7 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                         break;
                     }
                     int was_neutral = (e->kind == 1);
+                    int victim_fac = e->fac;
                     b->life = 0;
                     active_bullets--;
                     e->active = 0;
@@ -966,12 +985,26 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                             toast_timer = 90;
                         }
                     }
+                    if (victim_fac != FACTION_NEUTRAL) {
+                        standing[victim_fac] += STAND_HIT;
+                        if (standing[victim_fac] < STAND_MIN)
+                            standing[victim_fac] = STAND_MIN;
+                    }
                     if (was_neutral && !contract_done) {
                         static const char WTD[] = { 'W','A','N','T','E','D' };
                         int tn = 0;
                         for (int k = 0; k < 6 && tn < 23; k++) toast_buf[tn++] = WTD[k];
                         toast_buf[tn] = 0;
                         toast_timer = 150;
+                    } else if (!contract_done && victim_fac != FACTION_NEUTRAL) {
+                        // Quiet drone kill: show the faction cost (RED -10).
+                        int tn = 0;
+                        const char *fn = faction_name(victim_fac);
+                        while (*fn && tn < 23) toast_buf[tn++] = *fn++;
+                        if (tn < 23) toast_buf[tn++] = ' ';
+                        if (tn < 23) tn += fmt_standing(toast_buf + tn, STAND_HIT, 23 - tn);
+                        toast_buf[tn] = 0;
+                        toast_timer = 90;
                     }
                     break;
                 }
@@ -1574,14 +1607,43 @@ static void board_make_offer(int giver) {
     }
 }
 
-// Reward helper: score credit + mission-done toast (font-safe caps only).
+// Signed -50..+50 formatter (no division): writes sign + digits, returns len.
+static int fmt_standing(char *dst, int v, int cap) {
+    int n = 0;
+    if (v < 0) { dst[n++] = '-'; v = -v; }
+    else dst[n++] = '+';
+    int tens = 0;
+    while (v >= 10 && n < cap) { v -= 10; tens++; }
+    if (tens > 0 && n < cap) dst[n++] = (char)('0' + tens);
+    if (n < cap) dst[n++] = (char)('0' + v);
+    return n;
+}
+
+// Reward helper: score credit (+50 when the giver's faction likes you),
+// +10 standing with the giver, done toast naming the faction when owned.
 static void mission_pay(int reward) {
+    int gfac = FACTION_NEUTRAL;
+    if (mission_giver >= 0 && mission_giver < locations_count())
+        gfac = locations_get(mission_giver)->faction;
+    if (gfac != FACTION_NEUTRAL && standing[gfac] > 0)
+        reward += STAND_BONUS;
     score += (u32)reward;
     if (score > MAX_SCORE) score = MAX_SCORE;
     score_dirty = 1;
-    static const char DONE[] = { 'M','I','S','S','I','O','N',' ','D','O','N','E' };
     int tn = 0;
-    for (int k = 0; k < 12 && tn < 23; k++) toast_buf[tn++] = DONE[k];
+    if (gfac != FACTION_NEUTRAL) {
+        standing[gfac] += STAND_PAID;
+        if (standing[gfac] > STAND_MAX) standing[gfac] = STAND_MAX;
+        static const char DPRE2[] = { 'D','O','N','E',' ' };
+        for (int k = 0; k < 5 && tn < 23; k++) toast_buf[tn++] = DPRE2[k];
+        const char *fn = faction_name(gfac);
+        while (*fn && tn < 23) toast_buf[tn++] = *fn++;
+        if (tn < 23) toast_buf[tn++] = ' ';
+        if (tn < 23) tn += fmt_standing(toast_buf + tn, STAND_PAID, 23 - tn);
+    } else {
+        static const char DONE[] = { 'M','I','S','S','I','O','N',' ','D','O','N','E' };
+        for (int k = 0; k < 12 && tn < 23; k++) toast_buf[tn++] = DONE[k];
+    }
     toast_buf[tn] = 0;
     toast_timer = 150;
 }
@@ -2013,10 +2075,33 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
             ob[on] = 0;
             s = draw_text_raw(s, 128, 120, 48, ob);
         }
-        // Reward line (only three fixed rewards, no digit math).
-        if (vr == RW_DESTROY) s = draw_text_raw(s, 128, 120, 66, "RW 300");
-        else if (vr == RW_RECOVER) s = draw_text_raw(s, 128, 120, 66, "RW 250");
-        else s = draw_text_raw(s, 128, 120, 66, "RW 200");
+        // Reward line: total incl. +50 friend bonus, plus giver standing.
+        // (RW 350 RED +10 — fits the text pool, teaches both systems.)
+        {
+            int gbf = FACTION_NEUTRAL;
+            if (mission_giver >= 0 && mission_giver < locations_count())
+                gbf = locations_get(mission_giver)->faction;
+            int total = vr + ((gbf != FACTION_NEUTRAL && standing[gbf] > 0) ? STAND_BONUS : 0);
+            char rl[24];
+            int rn = 0;
+            rl[rn++] = 'R'; rl[rn++] = 'W'; rl[rn++] = ' ';
+            int h = 0;
+            while (total >= 100 && rn < 23) { total -= 100; h++; }
+            if (h > 0 && rn < 23) rl[rn++] = (char)('0' + h);
+            int t = 0;
+            while (total >= 10 && rn < 23) { total -= 10; t++; }
+            if (h > 0 || t > 0) { if (rn < 23) rl[rn++] = (char)('0' + t); }
+            if (rn < 23) rl[rn++] = (char)('0' + total);
+            if (gbf != FACTION_NEUTRAL) {
+                if (rn < 23) rl[rn++] = ' ';
+                const char *fn = faction_name(gbf);
+                while (*fn && rn < 22) rl[rn++] = *fn++;
+                if (rn < 23) rl[rn++] = ' ';
+                if (rn < 23) rn += fmt_standing(rl + rn, standing[gbf], 23 - rn);
+            }
+            rl[rn] = 0;
+            s = draw_text_raw(s, 128, 120, 66, rl);
+        }
         // Progress line.
         {
             char pg[12];

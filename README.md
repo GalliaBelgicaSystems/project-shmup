@@ -5,7 +5,7 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 - Mode 2 affine background (hardware-rotated/scrolled terrain)
 - Affine sprite jet (hardware-rotated)
 - 8.8 fixed-point math, 16-bit angles (65536 = one turn)
-- Procedural value-noise terrain (128x128 tiles, wraps)
+- Procedural value-noise terrain (128x128 tiles, finite with ocean border)
 
 ## Controls
 
@@ -14,12 +14,14 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 - A + Up / Down: climb / dive (camera zooms out / in with altitude)
 - B: fire (hold for autofire)
 - SELECT: cycle weapon (straight bolts / 3-way spread; top-centre icons show it: 1 = straight, 3 = spread)
-- START: restart after game over
-- A: continue after LEVEL FINISHED stats
+- START: pause / resume (pause shows a world map + red you-dot).
+  START on game over = restart the run.
+- A: continue after MISSION DONE stats
 
-Each level opens with a LEVEL banner + 3, 2, 1, GO! countdown (player frozen).
-Clearing all 15 drones shows LEVEL FINISHED with PRECISION (hits/shots),
-TIME (mm:ss to beat the level) and PICKUPS taken — press A for the next level.
+One finite world (edges clamp, no wrap) with missions back to back: each
+mission opens with a MISSION banner + 3, 2, 1, GO! countdown (player frozen).
+Clearing all 15 drones shows MISSION DONE with PRECISION (hits/shots),
+TIME (mm:ss) and PICKUPS taken — press A for the next mission on the same map.
 
 The jet is centred on screen. Dpad strafes it around like a helicopter/tank,
 // L/R rotate the airframe (and bullet direction), A+Up/Down changes altitude,

@@ -22,6 +22,14 @@ static inline s32 wrap_world(s32 v) {
     return v & WORLD_WRAP_MASK;
 }
 
+// Finite huge world: positions clamp at edges instead of wrapping.
+#define WORLD_PX_SUB ((WORLD_PX << 8))
+static inline s32 clamp_world(s32 v) {
+    if (v < 0) return 0;
+    if (v >= WORLD_PX_SUB) return WORLD_PX_SUB - 1;
+    return v;
+}
+
 // Branchless wrap of a world-space delta into [-131072, 131071] subpixels.
 static inline s32 wrap_delta(s32 d) {
     return (s32)((u32)d << (32 - WORLD_FP_BITS)) >> (32 - WORLD_FP_BITS);

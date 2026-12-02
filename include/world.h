@@ -17,3 +17,5 @@
 #endif
 
 void world_init(u32 seed);
+// Finite-world accessor: logical cell (0..63, 16px each) land? (for minimap)
+int world_cell_is_land(int cx, int cy);

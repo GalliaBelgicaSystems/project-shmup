@@ -70,10 +70,22 @@
 #define TILE_EXCL          78
 #define TILE_DOT           79
 
-// ── Level flow: LEVEL X banner, 3-2-1 countdown, GO!, play, FINISHED stats, A continues.
+// ── Mission flow (one finite huge world, no level regen): MISSION X banner,
+// 3-2-1 countdown, GO!, play, MISSION COMPLETE stats, A starts next mission.
+// START pauses to an equipment/map screen (ST_PAUSED) with a red you-dot.
 #define ST_INTRO           0
 #define ST_PLAY            1
 #define ST_FINISHED        2
+#define ST_PAUSED          3
+// Minimap: 8x4 OBJ tiles (64x32 px) + 1 red-dot tile, drawn on pause.
+#define MAP_TILES_W        8
+#define MAP_TILES_H        4
+#define MAP_TILE_BASE      80
+#define MAP_DOT_TILE       112
+#define MAP_SPR            84   // 32 sprites: 84..115
+#define MAP_DOT_SPR        116
+#define MAP_X0             88
+#define MAP_Y0             64
 #define INTRO_LEVEL_FRAMES 120  // "LEVEL X" shown
 #define INTRO_COUNT_FRAMES 60   // each of "3", "2", "1"
 #define INTRO_GO_FRAMES    60   // "GO!" shown
@@ -346,6 +358,12 @@ static void build_tiles(void) {
             tile_plot(MARK_TILE, x, y, 15);
         }
     }
+    // Red you-dot tile for the pause minimap (built once, reused every pause).
+    for (int y = 2; y < 6; y++) {
+        for (int x = 2; x < 6; x++) {
+            tile_plot(MAP_DOT_TILE, x, y, 6);
+        }
+    }
     blob16(SHADOW_L_TILE, 200, 5);
     blob16(SHADOW_M_TILE, 100, 5);
     for (int y = 0; y < 8; y++) {
@@ -361,6 +379,7 @@ static void build_tiles(void) {
 }
 
 static void spawn_pickups(void);
+void game_build_map_tiles(void);
 
 static void tint_level_palette(int lvl) {
     // New palette per map: small per-channel shifts on BG slots 1..31, clamped.
@@ -426,12 +445,11 @@ static void finish_level(void) {
     state = ST_FINISHED;
 }
 
-static void advance_level(void) {
+static void advance_mission(void) {
+    // One finite huge world: next mission keeps the same map, only the
+    // mission counter / stats reset. No world_init, no palette re-tint.
     level++;
     kills_this_level = 0;
-    world_seed = world_seed * 1664525u + 1013904223u;
-    world_init(world_seed);
-    tint_level_palette(level);
     for (int i = 0; i < MAX_BULLETS; i++) bullets[i].life = 0;
     for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
     for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = 0;
@@ -440,7 +458,6 @@ static void advance_level(void) {
     active_enemies = 0;
     invuln = 0;
     cool = 0;
-    spawn_pickups();
     spawn_timer = SPAWN_EVERY;
     reset_level_stats();
     start_intro();
@@ -571,8 +588,8 @@ static inline void fire_one_bullet(s32 px, s32 py, s32 yaw, int palt) {
         if (bullets[i].life) continue;
         s32 s = isin(yaw);
         s32 c = icos(yaw);
-        bullets[i].x = wrap_world(px + ((s * 5120) >> 8)); // 20 px ahead of nose
-        bullets[i].y = wrap_world(py - ((c * 5120) >> 8));
+        bullets[i].x = clamp_world(px + ((s * 5120) >> 8)); // 20 px ahead of nose
+        bullets[i].y = clamp_world(py - ((c * 5120) >> 8));
         bullets[i].vx = (s16)((s * BULLET_SPEED) >> 8);
         bullets[i].vy = (s16)(-((c * BULLET_SPEED) >> 8));
         bullets[i].life = BULLET_LIFE;
@@ -600,8 +617,8 @@ static inline void fire_player_spread(s32 px, s32 py, s32 yaw, int palt) {
 }
 
 static inline void aim_enemy_at(Enemy *e, s32 tx, s32 ty) {
-    s32 dx = wrap_delta(tx - e->x);
-    s32 dy = wrap_delta(ty - e->y);
+    s32 dx = tx - e->x;
+    s32 dy = ty - e->y;
     aim_velocity(dx, dy, e->spd, &e->vx, &e->vy);
 }
 
@@ -617,8 +634,8 @@ static inline void spawn_enemy(s32 px, s32 py) {
         s32 a = (s32)((next_rand() & 255u) << 8);
         s32 s = isin(a);
         s32 c = icos(a);
-        e->x = wrap_world(px + ((s * SPAWN_DIST) >> 8));
-        e->y = wrap_world(py - ((c * SPAWN_DIST) >> 8));
+        e->x = clamp_world(px + ((s * SPAWN_DIST) >> 8));
+        e->y = clamp_world(py - ((c * SPAWN_DIST) >> 8));
         e->spd = (u16)(ENEMY_SPEED + rand_range(100));
         e->cool = (u8)(60 + rand_range(60));
         e->alt = 0;
@@ -632,8 +649,8 @@ static inline void spawn_enemy(s32 px, s32 py) {
 
 static inline void enemy_fire(const Enemy *e, s32 px, s32 py) {
     if (active_ebullets >= MAX_EBULLETS) return;
-    s32 dx = wrap_delta(px - e->x);
-    s32 dy = wrap_delta(py - e->y);
+    s32 dx = px - e->x;
+    s32 dy = py - e->y;
     u32 ax = (u32)(dx < 0 ? -dx : dx);
     u32 ay = (u32)(dy < 0 ? -dy : dy);
     if ((ax > ay ? ax : ay) < 256u) return; // on top of player: hold fire
@@ -656,8 +673,14 @@ static inline void step_entities(s32 px, s32 py, int palt) {
         for (int i = 0; i < MAX_BULLETS; i++) {
             Bullet *b = &bullets[i];
             if (!b->life) continue;
-            b->x = wrap_world(b->x + b->vx);
-            b->y = wrap_world(b->y + b->vy);
+            b->x += b->vx;
+            b->y += b->vy;
+            // Finite world: bullets die at the edge instead of wrapping.
+            if (b->x < 0 || b->x >= WORLD_PX_SUB || b->y < 0 || b->y >= WORLD_PX_SUB) {
+                b->life = 0;
+                active_bullets--;
+                continue;
+            }
             if (--b->life == 0) active_bullets--;
         }
     }
@@ -665,8 +688,13 @@ static inline void step_entities(s32 px, s32 py, int palt) {
         for (int i = 0; i < MAX_EBULLETS; i++) {
             Bullet *b = &ebullets[i];
             if (!b->life) continue;
-            b->x = wrap_world(b->x + b->vx);
-            b->y = wrap_world(b->y + b->vy);
+            b->x += b->vx;
+            b->y += b->vy;
+            if (b->x < 0 || b->x >= WORLD_PX_SUB || b->y < 0 || b->y >= WORLD_PX_SUB) {
+                b->life = 0;
+                active_ebullets--;
+                continue;
+            }
             if (--b->life == 0) active_ebullets--;
         }
     }
@@ -677,8 +705,8 @@ static inline void step_entities(s32 px, s32 py, int palt) {
 
             // Orbit around the player so drones stay visible and cross in front.
             e->orb = (u16)(e->orb + ((i & 1) ? -ORBIT_RATE : ORBIT_RATE));
-            s32 ox = wrap_world(px + ((isin(e->orb) * ORBIT_R) >> 8));
-            s32 oy = wrap_world(py - ((icos(e->orb) * ORBIT_R) >> 8));
+            s32 ox = clamp_world(px + ((isin(e->orb) * ORBIT_R) >> 8));
+            s32 oy = clamp_world(py - ((icos(e->orb) * ORBIT_R) >> 8));
             aim_enemy_at(e, ox, oy);
 
             // Match player's altitude at 4 units/frame.
@@ -692,11 +720,11 @@ static inline void step_entities(s32 px, s32 py, int palt) {
             }
             e->alt = (u8)ea;
 
-            e->x = wrap_world(e->x + e->vx);
-            e->y = wrap_world(e->y + e->vy);
+            e->x = clamp_world(e->x + e->vx);
+            e->y = clamp_world(e->y + e->vy);
 
-            s32 dx = wrap_delta(px - e->x) >> 8;
-            s32 dy = wrap_delta(py - e->y) >> 8;
+            s32 dx = (px - e->x) >> 8;
+            s32 dy = (py - e->y) >> 8;
             if (dx * dx + dy * dy > DESPAWN_DIST_SQ) {
                 e->active = 0;
                 active_enemies--;
@@ -721,9 +749,9 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                 int da = (int)b->alt - (int)e->alt;
                 if ((u32)(da + (ALT_HIT_WINDOW - 1)) >= (u32)(2 * ALT_HIT_WINDOW - 1))
                     continue;
-                s32 dx = wrap_delta(b->x - e->x) >> 8;
+                s32 dx = (b->x - e->x) >> 8;
                 if ((u32)(dx + 13) > 26u) continue;
-                s32 dy = wrap_delta(b->y - e->y) >> 8;
+                s32 dy = (b->y - e->y) >> 8;
                 if ((u32)(dy + 13) > 26u) continue;
                 if (dx * dx + dy * dy < HIT_RADIUS_SQ) {
                     b->life = 0;
@@ -749,9 +777,9 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
         int da = palt - (int)b->alt;
         if ((u32)(da + (ALT_HIT_WINDOW - 1)) >= (u32)(2 * ALT_HIT_WINDOW - 1))
             continue;
-        s32 dx = wrap_delta(px - b->x) >> 8;
+        s32 dx = (px - b->x) >> 8;
         if ((u32)(dx + 13) > 26u) continue;
-        s32 dy = wrap_delta(py - b->y) >> 8;
+        s32 dy = (py - b->y) >> 8;
         if ((u32)(dy + 13) > 26u) continue;
         if (dx * dx + dy * dy < HIT_RADIUS_SQ) {
             for (int k = 0; k < MAX_EBULLETS; k++) ebullets[k].life = 0;
@@ -791,11 +819,27 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         return 0;
     }
     if (state == ST_FINISHED) {
-        // Stats screen: wait for A to continue to the next level.
+        // Stats screen: wait for A to start the next mission (same world).
         if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
-            advance_level();
+            advance_mission();
         }
         prev_keys = keys;
+        return 0;
+    }
+    if (state == ST_PAUSED) {
+        // Equipment/map pause: START or B resumes (edge-triggered).
+        if (((keys & KEY_START) && !(prev_keys & KEY_START)) ||
+            ((keys & KEY_B) && !(prev_keys & KEY_B))) {
+            state = ST_PLAY;
+        }
+        prev_keys = keys;
+        return 0;
+    }
+    if (state == ST_PLAY && (keys & KEY_START) && !(prev_keys & KEY_START)) {
+        // Enter pause: freeze sim, build the minimap tiles once.
+        state = ST_PAUSED;
+        prev_keys = keys;
+        game_build_map_tiles();
         return 0;
     }
     // SELECT cycles weapon on press edge.
@@ -827,9 +871,9 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
     if (active_pickups > 0) {
         for (int i = 0; i < MAX_PICKUPS; i++) {
             if (!pickup_active[i]) continue;
-            s32 dx = wrap_delta(pickup_x[i] - p->px) >> 8;
+            s32 dx = (pickup_x[i] - p->px) >> 8;
             if ((u32)(dx + 13) > 26u) continue;
-            s32 dy = wrap_delta(pickup_y[i] - p->py) >> 8;
+            s32 dy = (pickup_y[i] - p->py) >> 8;
             if ((u32)(dy + 13) > 26u) continue;
             if (dx * dx + dy * dy < PICKUP_RADIUS_SQ) {
                 pickup_active[i] = 0;
@@ -1001,15 +1045,35 @@ static inline int utoa_divfree(char *buf, unsigned v) {
     return n;
 }
 
-// "LEVEL <n>" (intro) / "LEVEL <n> FINISHED" (stats) into buf. Returns length.
+// Build the pause minimap tiles from the material grid (called on pause entry).
+// 64x64 logical cells -> 64x32 px (each pixel row covers 2 cell rows).
+// Water = blue (10), land = white (15). Runs once per pause, ~2k plots.
+void game_build_map_tiles(void) {
+    for (int ty = 0; ty < MAP_TILES_H; ty++) {
+        for (int tx = 0; tx < MAP_TILES_W; tx++) {
+            int tile = MAP_TILE_BASE + ty * MAP_TILES_W + tx;
+            for (int py = 0; py < 8; py++) {
+                int cell_y0 = (ty * 8 + py) * 2;
+                for (int px = 0; px < 8; px++) {
+                    int cell_x = tx * 8 + px;
+                    int land = world_cell_is_land(cell_x, cell_y0) ||
+                               world_cell_is_land(cell_x, cell_y0 + 1);
+                    tile_plot(tile, px, py, land ? 15 : 10);
+                }
+            }
+        }
+    }
+}
+
+// "MISSION <n>" (intro) / "MISSION <n> DONE" (stats) into buf. Returns length.
 static inline int build_level_line(char *buf, int lvl, int finished) {
-    static const char PRE[] = { 'L', 'E', 'V', 'E', 'L', ' ' };
-    static const char POST[] = { ' ', 'F', 'I', 'N', 'I', 'S', 'H', 'E', 'D' };
+    static const char PRE[] = { 'M', 'I', 'S', 'S', 'I', 'O', 'N', ' ' };
+    static const char POST[] = { ' ', 'D', 'O', 'N', 'E' };
     int n = 0;
-    for (int i = 0; i < 6; i++) buf[n++] = PRE[i];
+    for (int i = 0; i < 8; i++) buf[n++] = PRE[i];
     n += utoa_divfree(buf + n, (unsigned)lvl);
     if (finished) {
-        for (int i = 0; i < 9; i++) buf[n++] = POST[i];
+        for (int i = 0; i < 5; i++) buf[n++] = POST[i];
     }
     buf[n] = 0;
     return n;
@@ -1044,57 +1108,59 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
 
     int finished = (state == ST_FINISHED) && !over;
     int intro = (state == ST_INTRO) && !over;
+    int paused = (state == ST_PAUSED) && !over;
+    int stats_hide = finished || paused;
 
-    // Player bullets (hidden on the FINISHED stats screen).
-    if (finished) {
+    // Player bullets (hidden on the FINISHED stats / pause map screens).
+    if (stats_hide) {
         hide_sprites(BULLET_SPR, BULLET_SPR + MAX_BULLETS);
     }
     for (int i = 0; i < MAX_BULLETS; i++) {
-        if (finished) break;
+        if (stats_hide) break;
         const Bullet *b = &bullets[i];
         if (!b->life) {
             oam_buf[BULLET_SPR + i].attr0 = ATTR0_HIDE;
             continue;
         }
-        s32 dx = wrap_delta(b->x - px);
-        s32 dy = wrap_delta(b->y - py);
+        s32 dx = b->x - px;
+        s32 dy = b->y - py;
         int sx = JX + ((cz * dx + sz * dy + (1 << 19)) >> 20);
         int sy = JY + ((-sz * dx + cz * dy + (1 << 19)) >> 20);
         oam_set(BULLET_SPR + i, sx - 4, sy - 4, BULLET_TILE, ATTR1_SIZE_8, 1, 0);
     }
 
     // Enemy bullets (red palette bank 1).
-    if (finished) {
+    if (stats_hide) {
         hide_sprites(EBULLET_SPR, EBULLET_SPR + MAX_EBULLETS);
     }
     for (int i = 0; i < MAX_EBULLETS; i++) {
-        if (finished) break;
+        if (stats_hide) break;
         const Bullet *b = &ebullets[i];
         if (!b->life) {
             oam_buf[EBULLET_SPR + i].attr0 = ATTR0_HIDE;
             continue;
         }
-        s32 dx = wrap_delta(b->x - px);
-        s32 dy = wrap_delta(b->y - py);
+        s32 dx = b->x - px;
+        s32 dy = b->y - py;
         int sx = JX + ((cz * dx + sz * dy + (1 << 19)) >> 20);
         int sy = JY + ((-sz * dx + cz * dy + (1 << 19)) >> 20);
         oam_set(EBULLET_SPR + i, sx - 4, sy - 4, BULLET_TILE, ATTR1_SIZE_8, 1, 1);
     }
 
     // Heal pickups: on-screen crate, off-screen clamped rotating arrow.
-    // (slots reused for FINISHED stats text, so hidden there).
-    if (finished) {
+    // (slots reused for FINISHED stats / pause text, so hidden there).
+    if (stats_hide) {
         hide_sprites(PICKUP_SPR, ARROW_SPR + MAX_PICKUPS);
     }
     for (int i = 0; i < MAX_PICKUPS; i++) {
-        if (finished) break;
+        if (stats_hide) break;
         if (!pickup_active[i]) {
             oam_buf[PICKUP_SPR + i].attr0 = ATTR0_HIDE;
             oam_buf[ARROW_SPR + i].attr0 = ATTR0_HIDE;
             continue;
         }
-        s32 dx = wrap_delta(pickup_x[i] - px);
-        s32 dy = wrap_delta(pickup_y[i] - py);
+        s32 dx = pickup_x[i] - px;
+        s32 dy = pickup_y[i] - py;
         int sx = JX + ((cz * dx + sz * dy + (1 << 19)) >> 20);
         int sy = JY + ((-sz * dx + cz * dy + (1 << 19)) >> 20);
         if (sx >= 8 && sx < (SCREEN_W - 8) && sy >= 8 && sy < (SCREEN_H - 8)) {
@@ -1122,20 +1188,20 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     }
 
     // Enemies + ground shadows.
-    if (finished) {
+    if (stats_hide) {
         hide_sprites(ENEMY_SPR, ENEMY_SPR + MAX_ENEMIES);
         hide_sprites(SHADOW_SPR, SHADOW_SPR + MAX_ENEMIES);
     }
     for (int i = 0; i < MAX_ENEMIES; i++) {
-        if (finished) break;
+        if (stats_hide) break;
         const Enemy *e = &enemies[i];
         if (!e->active) {
             oam_buf[ENEMY_SPR + i].attr0 = ATTR0_HIDE;
             oam_buf[SHADOW_SPR + i].attr0 = ATTR0_HIDE;
             continue;
         }
-        s32 dx = wrap_delta(e->x - px);
-        s32 dy = wrap_delta(e->y - py);
+        s32 dx = e->x - px;
+        s32 dy = e->y - py;
         int ex = JX + ((cz * dx + sz * dy + (1 << 19)) >> 20);
         int ey = JY + ((-sz * dx + cz * dy + (1 << 19)) >> 20);
         draw_shadow(SHADOW_SPR + i, ex, ey, e->alt);
@@ -1147,8 +1213,8 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     if (health_dirty) update_health_hud();
 
     // Weapon indicator (top-centre): 1 bullet icon = straight, 3 = spread.
-    // Hidden on FINISHED (slots reused for stats text).
-    if (!finished) {
+    // Hidden on FINISHED / pause (slots reused for stats / pause text).
+    if (!stats_hide) {
         if (weapon == WEAPON_SPREAD) {
             oam_set(WEAPON_SPR + 0, 108, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
             oam_set(WEAPON_SPR + 1, 116, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
@@ -1188,6 +1254,30 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         }
         int next = draw_text_raw(TEXT_SPR, 128, 120, 70, s);
         hide_sprites(next, 128);
+    } else if (paused) {
+        // Pause equipment/map screen: PAUSED header, 64x32 minimap,
+        // red you-dot, blinking resume hint. Slots 71..76 header,
+        // 84..115 map, 116 dot, 117..127 hint.
+        int s = draw_text_raw(WEAPON_SPR, MAP_SPR, 120, 36, "PAUSED");
+        hide_sprites(s, MAP_SPR);
+        for (int i = 0; i < MAP_TILES_W * MAP_TILES_H; i++) {
+            int tx = i & 7;
+            int ty = i >> 3;
+            oam_set(MAP_SPR + i, MAP_X0 + tx * 8, MAP_Y0 + ty * 8,
+                    MAP_TILE_BASE + i, ATTR1_SIZE_8, 0, 0);
+        }
+        int wx = (p->px >> 8) >> 4;   // 0..63 world px -> map px
+        int wy = (p->py >> 8) >> 5;   // 0..31 world px -> map px
+        if (wx < 0) wx = 0; else if (wx > 63) wx = 63;
+        if (wy < 0) wy = 0; else if (wy > 31) wy = 31;
+        oam_set(MAP_DOT_SPR, MAP_X0 + wx - 4, MAP_Y0 + wy - 4,
+                MAP_DOT_TILE, ATTR1_SIZE_8, 0, 0);
+        if ((frame >> 4) & 1u) {
+            s = draw_text_raw(117, 128, 120, 112, "PRESS START");
+            hide_sprites(s, 128);
+        } else {
+            hide_sprites(117, 128);
+        }
     } else if (finished) {
         char l1[24], l2[20], l3[16], l4[16];
         build_level_line(l1, level, 1);

@@ -137,8 +137,8 @@ static void player_update(PlayerState *p, u16 keys) {
     if (mx != 0 || my != 0) {
         s32 step = FULL_SPEED;
         if (mx != 0 && my != 0) step = (step * 181) >> 8; // 1/sqrt(2) for diagonals
-        p->px = wrap_world(p->px + mx * step);
-        p->py = wrap_world(p->py + my * step);
+        p->px = clamp_world(p->px + mx * step);
+        p->py = clamp_world(p->py + my * step);
     }
 
     // Camera stays north-up so L/R rotation is visible on the sprite.

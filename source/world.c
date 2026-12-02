@@ -10,6 +10,16 @@ void world_init(u32 seed) {
     dma3_copy16(map, WORLD_MAP, WORLD_TILES * WORLD_TILES / 2);
 }
 
+int world_cell_is_land(int cx, int cy) {
+    // Exported-data path: no material grid; treat tile > deep/shallow as land.
+    if ((unsigned)cx >= 64u || (unsigned)cy >= 64u) return 0;
+    int tx = cx * 2, ty = cy * 2;
+    int idx = ty * WORLD_TILES + tx;
+    const volatile u8 *m = (const volatile u8 *)WORLD_MAP;
+    u8 t = m[idx];
+    return t > 3;
+}
+
 #else  // Kenney prefab path: material clusters -> edge-tile coastlines
 
 #include "world_tiles.h"
@@ -128,6 +138,18 @@ void world_init(u32 seed) {
               rndn(LCELLS), rndn(LCELLS), 0);
     }
 
+    // Finite world: 2-cell deep ocean border so edges read as a boundary.
+    for (int i = 0; i < LCELLS; i++) {
+        mat[i] = MAT_WATER;
+        mat[LCELLS + i] = MAT_WATER;
+        mat[(LCELLS - 1) * LCELLS + i] = MAT_WATER;
+        mat[(LCELLS - 2) * LCELLS + i] = MAT_WATER;
+        mat[i * LCELLS] = MAT_WATER;
+        mat[i * LCELLS + 1] = MAT_WATER;
+        mat[i * LCELLS + LCELLS - 1] = MAT_WATER;
+        mat[i * LCELLS + LCELLS - 2] = MAT_WATER;
+    }
+
     // Resolve materials to tiles: coasts from prefab-derived edge table,
     // water cells lightened next to land.
     for (int y = 0; y < LCELLS; y++) {
@@ -158,6 +180,11 @@ void world_init(u32 seed) {
             map[w0 + WORLD_TILES / 2] = (u16)((base + 2) | ((base + 3) << 8));
         }
     }
+}
+
+int world_cell_is_land(int cx, int cy) {
+    if ((unsigned)cx >= (unsigned)LCELLS || (unsigned)cy >= (unsigned)LCELLS) return 0;
+    return mat[cy * LCELLS + cx] != MAT_WATER;
 }
 
 #endif

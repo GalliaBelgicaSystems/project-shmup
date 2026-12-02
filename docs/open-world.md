@@ -66,11 +66,17 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   refuel, armour/radar/engine/special/utility slots, prices, cockpit
   preview, full `docs/equipment.md` equip-from-cargo UI.
 
-### Missions — only one verb
-- No mission boards, no radio calls, no world-event triggers, no
-  objectives UI or rewards at all (the 15-kill gate is gone by design).
-  Missing: search/rescue, recovery, convoy interception, base assault,
-  recon, escort, sabotage, bounty — plus multi-objective chains.
+### Mission board (`ST_BOARD` in `source/game.c`)
+- A at a BASE (low hover, 48px) opens the board: deterministic offer per
+  base (`giver % 3` with live fallbacks) — KILL 3 DRONES (300), RECON site
+  (200), LOOT cache/wreck (250). A accepts, A again drops, B/START exits.
+- One active contract, auto-rewarded in-world: kills/discovery/loot hooks
+  track progress (`KILL n/3`, `MISSION DONE` toasts), no return trip for v1.
+  Board shows objective + compass (N/NE/E/...) + `RW n` + `PROG n/m`.
+  Death wipes the contract. Same OAM borrow policy as garage/pause.
+- Still missing: radio calls, world-event triggers, search/rescue, convoy
+  interception, base assault, escort, sabotage, bounty, multi-objective
+  chains, return-to-base turn-ins.
 
 ### Loot + inventory — fixed caches ship, drops not started
 - Fixed CACHE/WRECK loot + 8-slot cargo + salvage ships (see above).
@@ -98,6 +104,8 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
 
 1. ~~Garage panel~~ ships (repair/weapon/cargo lines; refuel/equip next).
 2. ~~Fixed loot at CACHE/WRECK + 8-slot cargo~~ ships (drone drops next).
+3. ~~Mission board at BASE~~ ships v1 (3 contract types, auto-reward;
+   chains/turn-ins/assaults next).
 3. Mission board at BASE sites: destroy/recon/recover contracts with rewards.
 4. Enemy variety tied to regions (patrols near BUNKERs, faster aces later).
 5. Factions + heat/wanted, then SRAM save.

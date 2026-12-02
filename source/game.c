@@ -74,23 +74,33 @@
 #define TILE_EXCL          78
 #define TILE_DOT           79
 
-// ── Free sandbox flow: no missions, no kill gates. Endless play on one
-// finite huge world; enemies spawn forever (SPAWN_CAP at a time).
-// START pauses to an equipment/map screen (ST_PAUSED) with a red you-dot.
+// ── Free sandbox flow: no kill gates. Endless play on one finite huge
+// world; enemies spawn forever (SPAWN_CAP at a time).
+// START pauses to the map screen (ST_PAUSED) with a red you-dot.
 // A near a garage (low hover) opens the garage panel (ST_GARAGE).
+// A near a BASE (low hover) opens the mission board (ST_BOARD).
 //
 // OAM budget (all 128 slots, fixed layout, reused between screens):
 //   0 jet, 1..12 player bolts, 13..20 enemies, 21..25 score, 26..29 health,
 //   30..45 enemy bolts, 46..60 altitude bar, 61 marker, 62..69 shadows,
 //   70 player shadow, 71..73 weapon pips, 74..78 pickups, 79..83 arrows,
 //   84..127 text pool. Pause borrows 21..29 for map markers + 71..127 for
-//   map/text; garage borrows 21..29 (hidden) + 71..127 for its panel.
+//   map/text; garage and board each borrow 21..29 (hidden) + 71..127.
 // Rule: a screen that borrows HUD slots hides them and flags the HUD dirty
 // on exit so score/health redraw (BAR/MARK are never borrowed: BAR is
 // write-once and would not restore).
 #define ST_PLAY            1
 #define ST_PAUSED          3
 #define ST_GARAGE          4
+#define ST_BOARD           5
+// Step 3 contracts (mission board at BASE sites, run-scoped, no save yet).
+#define MST_DESTROY        0   // kill N drones anywhere
+#define MST_RECON          1   // discover target site
+#define MST_RECOVER        2   // loot target CACHE/WRECK
+#define DESTROY_NEED       3
+#define RW_DESTROY         300
+#define RW_RECON           200
+#define RW_RECOVER         250
 // Garage interaction range (px) and ceiling: low hover, landing later.
 #define GARAGE_RANGE_SQ    (48 * 48)
 #define GARAGE_MAX_ALT     64
@@ -199,6 +209,18 @@ static int has_magnet;
 static int has_belt;
 static int last_loot;
 static int loot_hint_cd;
+// Active contract (0 = none). Offer is generated on board entry from giver.
+static int mission_active;
+static int mission_type;
+static int mission_target;    // loc index, -1 for DESTROY
+static int mission_progress;
+static int mission_needed;
+static int mission_reward;
+static int mission_giver;
+static int board_offer;       // offer type while board open, -1 = show active
+static int board_target;
+static int board_needed;
+static int board_reward;
 
 static u32 score;
 static int health;
@@ -431,7 +453,10 @@ static int map_zoom = 1;
 static int map_view_ox, map_view_oy;
 static int map_dot_x, map_dot_y;
 static int near_garage(s32 px, s32 py, int alt);
+static int near_base(s32 px, s32 py, int alt);
 static int near_lootable(s32 px, s32 py, int alt);
+static void board_make_offer(int giver);
+static void mission_pay(int reward);
 static int loot_item_for(int loc_i);
 static const char *loot_name(int item);
 
@@ -496,6 +521,17 @@ static void clear_field(void) {
     health_dirty = 1;
     weapon = WEAPON_STRAIGHT;
     spread_unlocked = 0;   // SCATTER cache unlocks SPREAD (step 2 loot)
+    mission_active = 0;
+    mission_type = MST_DESTROY;
+    mission_target = -1;
+    mission_progress = 0;
+    mission_needed = DESTROY_NEED;
+    mission_reward = RW_DESTROY;
+    mission_giver = -1;
+    board_offer = MST_DESTROY;
+    board_target = -1;
+    board_needed = DESTROY_NEED;
+    board_reward = RW_DESTROY;
     cargo_n = 0;
     has_magnet = 0;
     has_belt = 0;
@@ -766,6 +802,25 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                     score += KILL_SCORE;
                     if (score > MAX_SCORE) score = MAX_SCORE;
                     score_dirty = 1;
+                    // DESTROY contract: count kills anywhere, auto-pay.
+                    if (mission_active && mission_type == MST_DESTROY) {
+                        mission_progress++;
+                        if (mission_progress >= mission_needed) {
+                            mission_active = 0;
+                            mission_target = -1;
+                            mission_progress = 0;
+                            mission_pay(mission_reward);
+                        } else {
+                            static const char KPRE[] = { 'K','I','L','L',' ' };
+                            int tn = 0;
+                            for (int k = 0; k < 5 && tn < 23; k++) toast_buf[tn++] = KPRE[k];
+                            toast_buf[tn++] = (char)('0' + (mission_progress > 9 ? 9 : mission_progress));
+                            toast_buf[tn++] = '/';
+                            toast_buf[tn++] = (char)('0' + (mission_needed > 9 ? 9 : mission_needed));
+                            toast_buf[tn] = 0;
+                            toast_timer = 90;
+                        }
+                    }
                     break;
                 }
             }
@@ -847,6 +902,73 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         // Enter garage: low hover at a garage site opens the panel.
         state = ST_GARAGE;
         gar_row = 0;
+        prev_keys = keys;
+        return 0;
+    }
+    if (state == ST_PLAY && (keys & KEY_A) && !(prev_keys & KEY_A)) {
+        int bi = near_base(p->px, p->py, p->alt);
+        if (bi >= 0) {
+            // Enter board: offer when free, active contract view when busy.
+            state = ST_BOARD;
+            mission_giver = bi;
+            if (!mission_active) board_make_offer(bi);
+            prev_keys = keys;
+            return 0;
+        }
+    }
+    if (state == ST_BOARD) {
+        // Board: A accepts the offer (or drops the active contract),
+        // B/START leaves. One active contract at a time, auto-rewarded.
+        if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
+            if (mission_active) {
+                mission_active = 0;
+                mission_target = -1;
+                mission_progress = 0;
+                static const char DR[] = { 'D','R','O','P','P','E','D' };
+                int tn = 0;
+                for (int k = 0; k < 7 && tn < 23; k++) toast_buf[tn++] = DR[k];
+                toast_buf[tn] = 0;
+                toast_timer = 120;
+            } else {
+                mission_active = 1;
+                mission_type = board_offer;
+                mission_target = board_target;
+                mission_needed = board_needed;
+                mission_reward = board_reward;
+                mission_progress = 0;
+                // Offer was built from live state at entry; revalidate the
+                // target here in case it resolved between entry and accept.
+                if (mission_type == MST_RECON && mission_target >= 0) {
+                    const Location *Lt = locations_get(mission_target);
+                    if (Lt->flags & LOC_FLAG_DISCOVERED) {
+                        mission_type = MST_DESTROY;
+                        mission_target = -1;
+                        mission_needed = DESTROY_NEED;
+                        mission_reward = RW_DESTROY;
+                    }
+                }
+                if (mission_type == MST_RECOVER && mission_target >= 0) {
+                    const Location *Lt = locations_get(mission_target);
+                    if (Lt->flags & LOC_FLAG_LOOTED) {
+                        mission_type = MST_DESTROY;
+                        mission_target = -1;
+                        mission_needed = DESTROY_NEED;
+                        mission_reward = RW_DESTROY;
+                    }
+                }
+                static const char ACC[] = { 'A','C','C','E','P','T','E','D' };
+                int tn = 0;
+                for (int k = 0; k < 8 && tn < 23; k++) toast_buf[tn++] = ACC[k];
+                toast_buf[tn] = 0;
+                toast_timer = 120;
+            }
+        }
+        if (((keys & KEY_B) && !(prev_keys & KEY_B)) ||
+            ((keys & KEY_START) && !(prev_keys & KEY_START))) {
+            state = ST_PLAY;
+            score_dirty = 1;  // board borrows score/health sprites
+            health_dirty = 1;
+        }
         prev_keys = keys;
         return 0;
     }
@@ -940,6 +1062,14 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
                 toast_buf[tn] = 0;
                 toast_timer = 150;
             }
+            // RECOVER contract: looting the exact target site pays out.
+            if (mission_active && mission_type == MST_RECOVER &&
+                mission_target == li) {
+                mission_active = 0;
+                mission_target = -1;
+                mission_progress = 0;
+                mission_pay(mission_reward);
+            }
             prev_keys = keys;
             return 0;
         }
@@ -1018,6 +1148,14 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
                 }
                 toast_buf[tn] = 0;
                 toast_timer = 150;
+                // RECON contract: discovering the exact target site pays out.
+                if (mission_active && mission_type == MST_RECON &&
+                    mission_target == i) {
+                    mission_active = 0;
+                    mission_target = -1;
+                    mission_progress = 0;
+                    mission_pay(mission_reward);
+                }
             }
             // Garage repair needs a low hover (landing comes with the
             // garage interface); high fly-bys don't count.
@@ -1198,6 +1336,78 @@ static inline int near_garage(s32 px, s32 py, int alt) {
     return 0;
 }
 
+// BASE in A-range: returns the base location index, or -1 when none.
+// Same 48px low-hover rule as garages/loot so one muscle memory works.
+static int near_base(s32 px, s32 py, int alt) {
+    if (alt >= GARAGE_MAX_ALT) return -1;
+    int n = locations_count();
+    for (int i = 0; i < n; i++) {
+        const Location *Lc = locations_get(i);
+        if (Lc->type != LOC_BASE) continue;
+        s32 dx = px - (((s32)Lc->cx << 12) + (8 << 8));
+        s32 dy = py - (((s32)Lc->cy << 12) + (8 << 8));
+        u32 ax = (u32)(dx < 0 ? -dx : dx);
+        u32 ay = (u32)(dy < 0 ? -dy : dy);
+        if (ax > (48u << 8) || ay > (48u << 8)) continue;
+        if (ax * ax + ay * ay < (48u << 8) * (48u << 8)) return i;
+    }
+    return -1;
+}
+
+// Contract offer for a giver BASE: deterministic per base index, with
+// live fallbacks (taken sites are skipped at accept time, not here).
+// RECON wants any undiscovered site; RECOVER wants any unlooted cache/wreck.
+static void board_make_offer(int giver) {
+    int n = locations_count();
+    int want = giver % 3;
+    if (want < 0) want += 3;
+    board_offer = want;
+    board_target = -1;
+    board_needed = DESTROY_NEED;
+    board_reward = RW_DESTROY;
+    if (want == MST_RECON) {
+        for (int i = 0; i < n; i++) {
+            if (i == giver) continue;
+            const Location *Lc = locations_get(i);
+            if (Lc->flags & LOC_FLAG_DISCOVERED) continue;
+            board_target = i;
+            break;
+        }
+        if (board_target < 0) {
+            board_offer = MST_DESTROY;
+            return;
+        }
+        board_needed = 1;
+        board_reward = RW_RECON;
+    } else if (want == MST_RECOVER) {
+        for (int i = 0; i < n; i++) {
+            const Location *Lc = locations_get(i);
+            if (Lc->flags & LOC_FLAG_LOOTED) continue;
+            if (Lc->type != LOC_CACHE && Lc->type != LOC_WRECK) continue;
+            board_target = i;
+            break;
+        }
+        if (board_target < 0) {
+            board_offer = MST_DESTROY;
+            return;
+        }
+        board_needed = 1;
+        board_reward = RW_RECOVER;
+    }
+}
+
+// Reward helper: score credit + mission-done toast (font-safe caps only).
+static void mission_pay(int reward) {
+    score += (u32)reward;
+    if (score > MAX_SCORE) score = MAX_SCORE;
+    score_dirty = 1;
+    static const char DONE[] = { 'M','I','S','S','I','O','N',' ','D','O','N','E' };
+    int tn = 0;
+    for (int k = 0; k < 12 && tn < 23; k++) toast_buf[tn++] = DONE[k];
+    toast_buf[tn] = 0;
+    toast_timer = 150;
+}
+
 // Fixed loot identity: stable per site index (run seed is fixed at 7 for now,
 // so index-stable == run-stable). CACHE holds weapon-ish parts, WRECK holds
 // survival-ish parts. Other site types hold no loot.
@@ -1360,8 +1570,9 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
 
     int paused = (state == ST_PAUSED) && !over;
     int garage = (state == ST_GARAGE) && !over;
-    // stats_hide: gameplay sprites hidden while paused/in garage (slots reused).
-    int stats_hide = paused || garage;
+    int board = (state == ST_BOARD) && !over;
+    // stats_hide: gameplay sprites hidden while paused/in garage/on board.
+    int stats_hide = paused || garage || board;
 
     // Player bullets (hidden on pause map / garage panel).
     if (stats_hide) {
@@ -1565,6 +1776,74 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
             }
             ll[ln] = 0;
             s = draw_text_raw(s, 128, 120, 100, ll);
+        }
+        if ((frame >> 4) & 1u) {
+            s = draw_text_raw(s, 128, 120, 118, "B BACK");
+        }
+        hide_sprites(s, 128);
+    } else if (board) {
+        // Mission board (text only, same borrow policy as garage: 21..29
+        // hidden, 71..127 text). Offer when free, active view when busy.
+        hide_sprites(SCORE_SPR, SCORE_SPR + 5);
+        hide_sprites(HEALTH_SPR, HEALTH_SPR + 4);
+        int s = draw_text_raw(71, 128, 120, 30, "BOARD");
+        int vt = mission_active ? mission_type : board_offer;
+        int vg = mission_active ? mission_target : board_target;
+        int vn = mission_active ? mission_needed : board_needed;
+        int vr = mission_active ? mission_reward : board_reward;
+        int vp = mission_active ? mission_progress : 0;
+        // Objective line (+ compass direction for site targets, no division).
+        {
+            char ob[24];
+            int on = 0;
+            if (vt == MST_DESTROY) {
+                static const char K3[] = { 'K','I','L','L',' ','3',' ','D','R','O','N','E','S' };
+                for (int k = 0; k < 13 && on < 23; k++) ob[on++] = K3[k];
+            } else {
+                const char *pre = (vt == MST_RECON) ? "RECON " : "LOOT ";
+                while (*pre && on < 23) ob[on++] = *pre++;
+                if (vg >= 0) {
+                    const Location *Lt = locations_get(vg);
+                    const char *tn2 = location_type_name(Lt->type);
+                    while (*tn2 && on < 18) ob[on++] = *tn2++;
+                    // Compass from player to target (cells, sign + 2x rule).
+                    s32 tdx = ((s32)Lt->cx - (s32)(px >> 12));
+                    s32 tdy = ((s32)Lt->cy - (s32)(py >> 12));
+                    u32 ax2 = (u32)(tdx < 0 ? -tdx : tdx);
+                    u32 ay2 = (u32)(tdy < 0 ? -tdy : tdy);
+                    if (on < 22) ob[on++] = ' ';
+                    if (ax2 > ay2 + ay2) {
+                        if (on < 23) ob[on++] = (tdx > 0 ? 'E' : 'W');
+                    } else if (ay2 > ax2 + ax2) {
+                        if (on < 23) ob[on++] = (tdy > 0 ? 'S' : 'N');
+                    } else {
+                        if (on < 23) ob[on++] = (tdy > 0 ? 'S' : 'N');
+                        if (on < 23) ob[on++] = (tdx > 0 ? 'E' : 'W');
+                    }
+                }
+            }
+            ob[on] = 0;
+            s = draw_text_raw(s, 128, 120, 48, ob);
+        }
+        // Reward line (only three fixed rewards, no digit math).
+        if (vr == RW_DESTROY) s = draw_text_raw(s, 128, 120, 66, "RW 300");
+        else if (vr == RW_RECOVER) s = draw_text_raw(s, 128, 120, 66, "RW 250");
+        else s = draw_text_raw(s, 128, 120, 66, "RW 200");
+        // Progress line.
+        {
+            char pg[12];
+            int qn = 0;
+            pg[qn++] = 'P'; pg[qn++] = 'R'; pg[qn++] = 'O'; pg[qn++] = 'G'; pg[qn++] = ' ';
+            pg[qn++] = (char)('0' + (vp > 9 ? 9 : vp));
+            pg[qn++] = '/';
+            pg[qn++] = (char)('0' + (vn > 9 ? 9 : vn));
+            pg[qn] = 0;
+            s = draw_text_raw(s, 128, 120, 84, pg);
+        }
+        if (!mission_active) {
+            s = draw_text_raw(s, 128, 120, 100, "A TAKE");
+        } else {
+            s = draw_text_raw(s, 128, 120, 100, "A DROP");
         }
         if ((frame >> 4) & 1u) {
             s = draw_text_raw(s, 128, 120, 118, "B BACK");

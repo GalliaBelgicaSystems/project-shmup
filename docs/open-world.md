@@ -63,8 +63,9 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
 
 ### Garage panel (`ST_GARAGE` in `source/game.c`)
 - A at a garage (low hover, 48px) opens the service panel: REPAIR row
-  (A heals to max), weapon row (LEFT/RIGHT swaps once unlocked),
-  `CARGO n/8` count + `LOOT <last>` lines. B/START exits, HUD redraws.
+  (A heals to max), weapon row (LEFT/RIGHT swaps once unlocked), SAVE row
+  (A writes the SRAM checkpoint), `CARGO n/8` count + `LOOT <last>` lines.
+  B/START exits, HUD redraws.
 - SPREAD starts locked: SELECT and the garage weapon row do nothing until
   the SCATTER cache loot unlocks it (loot makes progression real).
 
@@ -117,8 +118,16 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   installations that fight back, regional consequences, suspicion meter
   (binary calm/hostile for now), de-aggro by outrunning.
 
-### Persistence — session only
-- No SRAM save, no build codes. Death = full wipe (intended for now).
+### Persistence — garage checkpoints (`source/save.c`, SRAM)
+- 116-byte blob at 0x0E000000 (`JETSAV01` magic + version + additive
+  checksum): score, hp/max-hp, weapon/unlocks/passives, cargo 8, last loot,
+  standing, all 64 location flags, player pos/alt, seed. Verified on write.
+- Garage panel third row: A on SAVE writes the checkpoint (`SAVED` toast).
+  Boot auto-loads it (`LOADED`, hover + 1.5 s grace); game over offers
+  `A LOAD` when valid, START starts fresh AND wipes SRAM (single-life rule).
+- Missions, heat and live drones/bullets are session-only by design (deals
+  and wanted heat die with you; the world, loot and reputation persist).
+- Still missing: multiple slots, build codes, SRAM wear care.
 
 ### Economy + progression — not started
 - No money, fuel, ammo, repair kits, materials, scrap; no helicopter models

@@ -210,6 +210,9 @@ int main(void) {
     PlayerState player;
     BgAffine bg;
     player_reset(&player);
+    // Resume the last garage checkpoint when SRAM holds one (silent fresh
+    // boot otherwise); death-START still wipes it (see game_update).
+    game_load_checkpoint(&player);
 
     // Populate frame 0 cleanly before enabling the LCD.
     world_update_window(player.px, player.py);

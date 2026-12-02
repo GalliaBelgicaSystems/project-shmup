@@ -29,6 +29,7 @@
 #include "game.h"
 #include "math_fp.h"
 #include "locations.h"
+#include "save.h"
 
 #if __has_include("jet_sprite.h")
 #include "jet_sprite.h"
@@ -488,6 +489,9 @@ static int map_zoom = 1;
 static int map_view_ox, map_view_oy;
 static int map_dot_x, map_dot_y;
 static int near_garage(s32 px, s32 py, int alt);
+void game_save_checkpoint(const PlayerState *p);
+int game_load_checkpoint(PlayerState *p);
+int game_has_save(void);
 static int near_base(s32 px, s32 py, int alt);
 static int near_lootable(s32 px, s32 py, int alt);
 static void board_make_offer(int giver);
@@ -1039,10 +1043,19 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
     }
 }
 
-int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
+int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
     frame++;
     if (over) {
+        // A reloads the last garage checkpoint (if any); START starts
+        // fresh and wipes the checkpoint (single-life roguelite rule).
+        if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
+            if (game_load_checkpoint(p)) {
+                prev_keys = keys;
+                return 0;
+            }
+        }
         if (keys & KEY_START) {
+            save_wipe();
             rng = 0x12345678u;
             clear_field();
             frame = 0;
@@ -1159,12 +1172,12 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
     }
     if (state == ST_GARAGE) {
         // Garage panel: UP/DOWN cursor, LEFT/RIGHT switches weapon,
-        // A repairs to full on the repair row, B/START leaves.
+        // A repairs (row 0) or writes the SRAM checkpoint (row 2).
         if ((keys & KEY_UP) && !(prev_keys & KEY_UP)) {
             if (gar_row > 0) gar_row--;
         }
         if ((keys & KEY_DOWN) && !(prev_keys & KEY_DOWN)) {
-            if (gar_row < 1) gar_row++;
+            if (gar_row < 2) gar_row++;
         }
         if ((keys & KEY_LEFT) && !(prev_keys & KEY_LEFT)) {
             weapon = WEAPON_STRAIGHT;
@@ -1176,6 +1189,8 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
             if (gar_row == 0 && health < max_hp) {
                 health = max_hp;
                 health_dirty = 1;
+            } else if (gar_row == 2) {
+                game_save_checkpoint(p);
             }
         }
         if (((keys & KEY_B) && !(prev_keys & KEY_B)) ||
@@ -1648,6 +1663,137 @@ static void mission_pay(int reward) {
     toast_timer = 150;
 }
 
+// ── SRAM checkpoints (116-byte blob, see save.h)
+// 0..7 magic JETSAV01, 8 version, 9 cargo_n, 10..17 cargo, 18 spread,
+// 19 max_hp, 20 health, 21 weapon, 22 magnet, 23 belt, 24 last_loot,
+// 25..27 standing[1..3], 28..31 score, 32..95 location flags,
+// 96..103 px/py, 104 alt, 108..111 seed, 115 checksum.
+static void put32(u8 *d, int o, u32 v) {
+    d[o] = (u8)(v & 255u);
+    d[o + 1] = (u8)((v >> 8) & 255u);
+    d[o + 2] = (u8)((v >> 16) & 255u);
+    d[o + 3] = (u8)((v >> 24) & 255u);
+}
+
+static u32 get32(const u8 *d, int o) {
+    return (u32)d[o] | ((u32)d[o + 1] << 8) |
+           ((u32)d[o + 2] << 16) | ((u32)d[o + 3] << 24);
+}
+
+int game_has_save(void) {
+    u8 d[SAVE_SIZE];
+    return save_read(d);
+}
+
+void game_save_checkpoint(const PlayerState *p) {
+    u8 d[SAVE_SIZE];
+    for (int i = 0; i < SAVE_SIZE; i++) d[i] = 0;
+    d[0] = 'J'; d[1] = 'E'; d[2] = 'T'; d[3] = 'S';
+    d[4] = 'A'; d[5] = 'V'; d[6] = '0'; d[7] = '1';
+    d[8] = 1;
+    d[9] = (u8)cargo_n;
+    for (int i = 0; i < CARGO_MAX; i++) d[10 + i] = cargo[i];
+    d[18] = (u8)(spread_unlocked ? 1 : 0);
+    d[19] = (u8)max_hp;
+    d[20] = (u8)health;
+    d[21] = (u8)weapon;
+    d[22] = (u8)(has_magnet ? 1 : 0);
+    d[23] = (u8)(has_belt ? 1 : 0);
+    d[24] = (u8)last_loot;
+    for (int f = 1; f < FACTION_COUNT; f++) d[24 + f] = (u8)(standing[f] & 255);
+    put32(d, 28, score);
+    {
+        int n = locations_count();
+        if (n > MAX_LOCATIONS) n = MAX_LOCATIONS;
+        for (int i = 0; i < n; i++) d[32 + i] = locations_get(i)->flags & 3u;
+    }
+    put32(d, 96, (u32)p->px);
+    put32(d, 100, (u32)p->py);
+    d[104] = (u8)(p->alt < 0 ? 0 : (p->alt > ALT_MAX ? ALT_MAX : p->alt));
+    put32(d, 108, world_seed);
+    {
+        u8 sum = 0;
+        for (int i = 0; i < SAVE_SIZE - 1; i++) sum = (u8)(sum + d[i]);
+        d[SAVE_SIZE - 1] = sum;
+    }
+    {
+        static const char SVD[] = { 'S','A','V','E','D' };
+        static const char SFL[] = { 'S','A','V','E',' ','F','A','I','L' };
+        int tn = 0;
+        if (save_write(d)) {
+            for (int k = 0; k < 5 && tn < 23; k++) toast_buf[tn++] = SVD[k];
+        } else {
+            for (int k = 0; k < 9 && tn < 23; k++) toast_buf[tn++] = SFL[k];
+        }
+        toast_buf[tn] = 0;
+        toast_timer = 150;
+    }
+}
+
+int game_load_checkpoint(PlayerState *p) {
+    u8 d[SAVE_SIZE];
+    if (!save_read(d)) return 0;
+    if (d[8] != 1) return 0;
+    clear_field();
+    cargo_n = d[9] > CARGO_MAX ? CARGO_MAX : (int)d[9];
+    for (int i = 0; i < CARGO_MAX; i++) cargo[i] = d[10 + i];
+    spread_unlocked = d[18] ? 1 : 0;
+    max_hp = (int)d[19];
+    if (max_hp < 100) max_hp = 100;
+    if (max_hp > LOOT_MAX_HP) max_hp = LOOT_MAX_HP;
+    health = (int)d[20];
+    if (health < 0) health = 0;
+    if (health > max_hp) health = max_hp;
+    weapon = (int)d[21];
+    if (weapon < 0 || weapon >= WEAPON_COUNT) weapon = WEAPON_STRAIGHT;
+    if (weapon == WEAPON_SPREAD && !spread_unlocked) weapon = WEAPON_STRAIGHT;
+    has_magnet = d[22] ? 1 : 0;
+    has_belt = d[23] ? 1 : 0;
+    last_loot = (int)d[24];
+    for (int f = 1; f < FACTION_COUNT; f++) {
+        int v = (int)(s8)d[24 + f];
+        if (v < STAND_MIN) v = STAND_MIN;
+        if (v > STAND_MAX) v = STAND_MAX;
+        standing[f] = v;
+    }
+    score = get32(d, 28);
+    if (score > MAX_SCORE) score = MAX_SCORE;
+    {
+        int n = locations_count();
+        if (n > MAX_LOCATIONS) n = MAX_LOCATIONS;
+        for (int i = 0; i < n; i++) {
+            if (d[32 + i] & 1u) locations_set_discovered(i);
+            if (d[32 + i] & 2u) locations_set_looted(i);
+        }
+    }
+    p->px = clamp_world((s32)get32(d, 96));
+    p->py = clamp_world((s32)get32(d, 100));
+    p->vx = 0;
+    p->vy = 0;
+    p->yaw = 0;
+    p->cam_yaw = 0;
+    p->yaw_rate_fp = 0;
+    {
+        int a = (int)d[104];
+        if (a < 0) a = 0;
+        if (a > ALT_MAX) a = ALT_MAX;
+        p->alt = a;
+    }
+    over = 0;
+    invuln = 90;
+    score_dirty = 1;
+    health_dirty = 1;
+    state = ST_PLAY;
+    {
+        static const char LDD[] = { 'L','O','A','D','E','D' };
+        int tn = 0;
+        for (int k = 0; k < 6 && tn < 23; k++) toast_buf[tn++] = LDD[k];
+        toast_buf[tn] = 0;
+        toast_timer = 150;
+    }
+    return 1;
+}
+
 // Fixed loot identity: stable per site index (run seed is fixed at 7 for now,
 // so index-stable == run-stable). CACHE holds weapon-ish parts, WRECK holds
 // survival-ish parts. Other site types hold no loot.
@@ -1947,6 +2093,10 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         if ((frame >> 4) & 1u) {
             s = draw_text_raw(s, 128, 120, 80, "PRESS START");
         }
+        // Checkpoint reload offer (only when SRAM holds a valid run).
+        if (game_has_save()) {
+            s = draw_text_raw(s, 128, 120, 98, "A LOAD");
+        }
         hide_sprites(s, 128);
     } else if (paused) {
         // Pause equipment/map screen: PAUSED header, 72x40 minimap,
@@ -2027,8 +2177,12 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
             ll[ln] = 0;
             s = draw_text_raw(s, 128, 120, 100, ll);
         }
-        if ((frame >> 4) & 1u) {
-            s = draw_text_raw(s, 128, 120, 118, "B BACK");
+        // SAVE row doubles as the exit-hint row budget-wise (B/START exits
+        // are standard across pause/board/garage; panel must fit 71..127).
+        if (gar_row == 2) {
+            s = draw_text_raw(s, 128, 120, 118, ">SAVE");
+        } else {
+            s = draw_text_raw(s, 128, 120, 118, " SAVE");
         }
         hide_sprites(s, 128);
     } else if (board) {

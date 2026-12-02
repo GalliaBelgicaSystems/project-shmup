@@ -28,7 +28,12 @@ typedef struct {
 //   2. During VBlank: game_commit_draw() (DMA3 copies Shadow OAM to hardware OAM)
 // game_update() returns 1 when START is pressed on the game-over screen.
 void game_init(void);
-int  IWRAM_CALL game_update(const PlayerState *p, u16 keys);
+int  IWRAM_CALL game_update(PlayerState *p, u16 keys);
+// SRAM checkpoints (garage SAVE): survive death and power cycles.
+// Fresh START after death wipes the checkpoint; boot auto-loads it.
+void game_save_checkpoint(const PlayerState *p);
+int  game_load_checkpoint(PlayerState *p); // 1 if a valid save applied
+int  game_has_save(void);
 void IWRAM_CALL game_prepare_draw(const PlayerState *p);
 void IWRAM_CALL game_commit_draw(void);
 int  game_is_over(void);

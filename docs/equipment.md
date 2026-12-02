@@ -189,14 +189,17 @@ CARGO 5/8                 <- unequipped list, scrolls
 - Power ceiling: best build kills ~30% faster than commons-only; no per-level
   enemy scaling in v1 (existing SPAWN_CAP stays 3).
 
-## 9. Death = roguelite restart (decided v1)
+## 9. Death = roguelite restart with garage checkpoints (ships)
 
-- Dying (HP 0) → GAME OVER screen → START wipes **everything**: equipped
-  build, cargo, score → fresh run with the starting kit.
-- No SRAM save, no build codes, no keep-equipped in v1. Rationale: pausing
-  to re-equip mid-run is already the strategic layer; death must have teeth.
-- Future (explicitly parked): half-cargo keep, SRAM save (`jet.sav`), or
-  12-char build-code password. Revisit only after pause-equip screen ships.
+- Dying (HP 0) → GAME OVER screen → START wipes **everything** (run +
+  SRAM checkpoint) → fresh run with the starting kit.
+- Garage SAVE writes a 116-byte SRAM checkpoint (build, cargo, score,
+  standings, discoveries, position); A on game-over reloads it, boot
+  auto-loads it. Checkpoint model: the world persists, deals/heat don't.
+- No build codes, no keep-equipped past a wipe in v1. Rationale: checkpoints
+  at garages are the strategic layer; death must still have teeth.
+- Future (explicitly parked): half-cargo keep, multiple slots, or 12-char
+  build-code password.
 - Lifetime-run totals show on GAME OVER
   (`KILLS 47 . LOOT 6 . BEST SCATTER MK.II *`).
 

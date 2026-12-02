@@ -1,4 +1,6 @@
-// Shooter layer on the flight demo: bullets (straight/spread via SELECT), orbiting enemies, altitude-gated hits, HUD.
+// Shooter layer on the flight demo: bullets (straight/spread), hostile orbit
+// drones + neutral patrols (first hit aggroes, killing one brings WANTED
+// heat), altitude-gated hits, HUD.
 // Positions are 8.8 fixed-point in the finite 4096x4096 world (edges clamp, no wrap).
 //
 // OAM layout (all built in shadow oam_buf during HDraw, DMA3-copied in VBlank):
@@ -168,8 +170,19 @@ typedef struct {
     u8  cool;
     u8  alt;
     u8  active;
+    u8  kind;    // 0 = hostile drone, 1 = neutral patrol (aggroes when shot)
+    u8  aggro;   // neutral only: 0 calm, 1 provoked (fights like a drone)
+    u8  hp;      // hostile 1, neutral 2 (first hit provokes, second kills)
     u8  pad;
 } Enemy;
+// Heat (GTA wanted-lite): killing a neutral sets WANTED_TIME, decaying
+// 1/sec. While heat > 0 the hostile spawn cap grows by one.
+#define WANTED_TIME        45
+#define NEUTRAL_CAP        2
+#define NEUTRAL_EVERY      240   // frames between neutral patrol spawns
+static int heat;
+static int heat_tick;
+static int neutral_timer;
 
 // ── State (IWRAM BSS)
 static ObjAttr oam_buf[128] __attribute__((aligned(4)));
@@ -537,6 +550,9 @@ static void clear_field(void) {
     has_belt = 0;
     last_loot = LOOT_NONE;
     loot_hint_cd = 0;
+    heat = 0;
+    heat_tick = 0;
+    neutral_timer = NEUTRAL_EVERY;
     prev_keys = 0;
     locations_init(world_seed);
     toast_timer = 0;
@@ -665,26 +681,92 @@ static inline void aim_enemy_at(Enemy *e, s32 tx, s32 ty) {
 }
 
 static inline void spawn_enemy(s32 px, s32 py) {
-    if (--spawn_timer > 0) return;
-    spawn_timer = SPAWN_EVERY;
-    if (active_enemies >= SPAWN_CAP) return;
-
-    for (int i = 0; i < MAX_ENEMIES; i++) {
-        if (enemies[i].active) continue;
-        Enemy *e = &enemies[i];
-        s32 a = (s32)((next_rand() & 255u) << 8);
-        s32 s = isin(a);
-        s32 c = icos(a);
-        e->x = clamp_world(px + ((s * SPAWN_DIST) >> 8));
-        e->y = clamp_world(py - ((c * SPAWN_DIST) >> 8));
-        e->spd = (u16)(ENEMY_SPEED + rand_range(100));
-        e->cool = (u8)(60 + rand_range(60));
-        e->alt = 0;
-        e->orb = (u16)next_rand();
-        e->active = 1;
-        aim_enemy_at(e, px, py);
-        active_enemies++;
-        return;
+    // Hostiles orbit the player (cap grows by one while wanted).
+    if (--spawn_timer <= 0) {
+        spawn_timer = SPAWN_EVERY;
+        int cap = SPAWN_CAP + (heat > 0 ? 1 : 0);
+        int hostile_n = 0;
+        for (int k = 0; k < MAX_ENEMIES; k++) {
+            if (!enemies[k].active) continue;
+            if (enemies[k].kind == 0 || enemies[k].aggro) hostile_n++;
+        }
+        if (hostile_n < cap) {
+            for (int i = 0; i < MAX_ENEMIES; i++) {
+                if (enemies[i].active) continue;
+                Enemy *e = &enemies[i];
+                s32 a = (s32)((next_rand() & 255u) << 8);
+                s32 s = isin(a);
+                s32 c = icos(a);
+                e->x = clamp_world(px + ((s * SPAWN_DIST) >> 8));
+                e->y = clamp_world(py - ((c * SPAWN_DIST) >> 8));
+                e->spd = (u16)(ENEMY_SPEED + rand_range(100));
+                e->cool = (u8)(60 + rand_range(60));
+                e->alt = 0;
+                e->orb = (u16)next_rand();
+                e->kind = 0;
+                e->aggro = 0;
+                e->hp = 1;
+                e->active = 1;
+                aim_enemy_at(e, px, py);
+                active_enemies++;
+                break;
+            }
+        }
+    }
+    // Neutral patrols: independent world entities anchored near a site when
+    // one is close (cell-space box check, no overflow), else offset spawn.
+    // They cruise waypoints and never fire unless provoked.
+    if (--neutral_timer > 0) return;
+    neutral_timer = NEUTRAL_EVERY;
+    {
+        int neutral_n = 0;
+        for (int k = 0; k < MAX_ENEMIES; k++) {
+            if (enemies[k].active && enemies[k].kind == 1 && !enemies[k].aggro)
+                neutral_n++;
+        }
+        if (neutral_n >= NEUTRAL_CAP) return;
+        for (int i = 0; i < MAX_ENEMIES; i++) {
+            if (enemies[i].active) continue;
+            Enemy *e = &enemies[i];
+            int pcx = (int)(px >> 12);
+            int pcy = (int)(py >> 12);
+            int anchored = 0;
+            int n = locations_count();
+            for (int li = 0; li < n; li++) {
+                const Location *Lc = locations_get(li);
+                int dxc = pcx - (int)Lc->cx;
+                if (dxc > 50 || dxc < -50) continue;
+                int dyc = pcy - (int)Lc->cy;
+                if (dyc > 50 || dyc < -50) continue;
+                int ox = (int)(next_rand() & 255u) - 128;
+                int oy = (int)(next_rand() & 255u) - 128;
+                e->x = clamp_world((((s32)Lc->cx << 12) + (8 << 8)) + (s32)(ox << 8));
+                e->y = clamp_world((((s32)Lc->cy << 12) + (8 << 8)) + (s32)(oy << 8));
+                anchored = 1;
+                break;
+            }
+            if (!anchored) {
+                s32 a = (s32)((next_rand() & 255u) << 8);
+                e->x = clamp_world(px + ((isin(a) * SPAWN_DIST) >> 8));
+                e->y = clamp_world(py - ((icos(a) * SPAWN_DIST) >> 8));
+            }
+            e->spd = (u16)(ENEMY_SPEED - 200);
+            e->cool = (u8)(180 + rand_range(80));
+            e->alt = 0;
+            e->orb = (u16)next_rand();
+            e->kind = 1;
+            e->aggro = 0;
+            e->hp = 2;
+            e->active = 1;
+            {
+                s32 a2 = (s32)((next_rand() & 255u) << 8);
+                s32 tx = e->x + ((isin(a2) * 51200) >> 8);
+                s32 ty = e->y - ((icos(a2) * 51200) >> 8);
+                aim_enemy_at(e, tx, ty);
+            }
+            active_enemies++;
+            return;
+        }
     }
 }
 
@@ -744,11 +826,24 @@ static inline void step_entities(s32 px, s32 py, int palt) {
             Enemy *e = &enemies[i];
             if (!e->active) continue;
 
-            // Orbit around the player so drones stay visible and cross in front.
-            e->orb = (u16)(e->orb + ((i & 1) ? -ORBIT_RATE : ORBIT_RATE));
-            s32 ox = clamp_world(px + ((isin(e->orb) * ORBIT_R) >> 8));
-            s32 oy = clamp_world(py - ((icos(e->orb) * ORBIT_R) >> 8));
-            aim_enemy_at(e, ox, oy);
+            if (e->kind == 1 && !e->aggro) {
+                // Calm patrol: cruise between random waypoints, never fires.
+                // Independent motion (not player-anchored); aggro flips it
+                // to the hostile branch below from the next frame on.
+                if (--e->cool == 0) {
+                    e->cool = (u8)(180 + rand_range(80));
+                    s32 a2 = (s32)((next_rand() & 255u) << 8);
+                    s32 tx = e->x + ((isin(a2) * 51200) >> 8);
+                    s32 ty = e->y - ((icos(a2) * 51200) >> 8);
+                    aim_enemy_at(e, tx, ty);
+                }
+            } else {
+                // Hostile (drone or provoked patrol): orbit + shoot.
+                e->orb = (u16)(e->orb + ((i & 1) ? -ORBIT_RATE : ORBIT_RATE));
+                s32 ox = clamp_world(px + ((isin(e->orb) * ORBIT_R) >> 8));
+                s32 oy = clamp_world(py - ((icos(e->orb) * ORBIT_R) >> 8));
+                aim_enemy_at(e, ox, oy);
+            }
 
             // Match player's altitude at 4 units/frame.
             int ea = e->alt;
@@ -795,10 +890,33 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                 s32 dy = (b->y - e->y) >> 8;
                 if ((u32)(dy + 13) > 26u) continue;
                 if (dx * dx + dy * dy < HIT_RADIUS_SQ) {
+                    // Calm neutral soaks the first hit and turns hostile
+                    // (aggro) instead of dying: provoke, then kill.
+                    if (e->kind == 1 && !e->aggro && e->hp > 1) {
+                        e->hp--;
+                        e->aggro = 1;
+                        b->life = 0;
+                        active_bullets--;
+                        static const char AGR[] = { 'A','G','G','R','O' };
+                        int tn = 0;
+                        for (int k = 0; k < 5 && tn < 23; k++) toast_buf[tn++] = AGR[k];
+                        toast_buf[tn] = 0;
+                        toast_timer = 120;
+                        break;
+                    }
+                    int was_neutral = (e->kind == 1);
                     b->life = 0;
                     active_bullets--;
                     e->active = 0;
                     active_enemies--;
+                    // Killing a neutral is a crime: wanted heat + extra drone
+                    // pressure. (DESTROY contracts still count the kill; the
+                    // WANTED toast only shows when it would not hide a pay.)
+                    int contract_done = 0;
+                    if (was_neutral) {
+                        heat = WANTED_TIME;
+                        heat_tick = 0;
+                    }
                     score += KILL_SCORE;
                     if (score > MAX_SCORE) score = MAX_SCORE;
                     score_dirty = 1;
@@ -810,6 +928,7 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                             mission_target = -1;
                             mission_progress = 0;
                             mission_pay(mission_reward);
+                            contract_done = 1;
                         } else {
                             static const char KPRE[] = { 'K','I','L','L',' ' };
                             int tn = 0;
@@ -820,6 +939,13 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                             toast_buf[tn] = 0;
                             toast_timer = 90;
                         }
+                    }
+                    if (was_neutral && !contract_done) {
+                        static const char WTD[] = { 'W','A','N','T','E','D' };
+                        int tn = 0;
+                        for (int k = 0; k < 6 && tn < 23; k++) toast_buf[tn++] = WTD[k];
+                        toast_buf[tn] = 0;
+                        toast_timer = 150;
                     }
                     break;
                 }
@@ -1197,6 +1323,22 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         }
     }
     if (invuln) invuln--;
+    // Wanted heat decays 1/sec; hitting zero clears the extra drone.
+    if (heat > 0) {
+        if (++heat_tick >= 60) {
+            heat_tick = 0;
+            heat--;
+            if (heat == 0) {
+                static const char CLR[] = { 'C','L','E','A','R' };
+                int tn = 0;
+                for (int k = 0; k < 5 && tn < 23; k++) toast_buf[tn++] = CLR[k];
+                toast_buf[tn] = 0;
+                toast_timer = 120;
+            }
+        }
+    } else {
+        heat_tick = 0;
+    }
     prev_keys = keys;
     return 0;
 }

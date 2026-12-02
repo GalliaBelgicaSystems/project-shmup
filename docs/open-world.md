@@ -83,10 +83,19 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   Still missing: drone drops, rarity/perks, equip-from-cargo loadouts.
   `docs/equipment.md` sections 4-6 remain the full spec for that.
 
-### Living sandbox — not started
-- No factions, no heat/wanted, no reputation, no patrols/convoys, no
-  civilians/police/military behaviours, no regional consequences
-  (destroyed radar weakening an area, rescued friendlies, etc.).
+### Living sandbox — first heartbeat (neutral patrols + aggro + heat)
+- Up to 2 neutral patrol helis cruise waypoints independently (anchored
+  near a site within 50 cells when one is close, else offset-spawned).
+  They never fire unless provoked; aggroed ones orbit + shoot like drones.
+- Aggro: a calm neutral soaks the first hit and turns hostile (`AGGRO`
+  toast). Killing any neutral sets 45 s `WANTED` heat (decays 1/s, `CLEAR`
+  toast at zero); while wanted the hostile spawn cap grows 3 → 4.
+  DESTROY contracts count neutral kills too (crime pays, literally).
+- Zero extra OAM: patrols reuse the 8 enemy/shadow slots (3–4 hostile +
+  2 neutral fits). They share drone art for now (tell in the manual).
+- Still missing: factions, reputation, convoys/ground vehicles, military
+  installations that fight back, regional consequences, suspicion meter
+  (binary calm/hostile for now), de-aggro by outrunning.
 
 ### Persistence — session only
 - No SRAM save, no build codes. Death = full wipe (intended for now).

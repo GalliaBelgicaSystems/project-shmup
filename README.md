@@ -5,8 +5,9 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 - Mode 2 affine background (hardware-rotated/scrolled terrain)
 - Affine sprite jet (hardware-rotated)
 - 8.8 fixed-point math, 16-bit angles (65536 = one turn)
-- Procedural prefab terrain: finite 4096x4096 px world (256x256 cells),
-  streamed through a sliding 64x64-cell VRAM window with ocean border
+- Hash-based procedural terrain: finite 98304x98304 px world (6144x6144 cells,
+  ~10 min to fly across), nothing stored, streamed through a sliding
+  64x64-cell VRAM window with ocean border
 
 ## Controls
 
@@ -15,7 +16,8 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 - A + Up / Down: climb / dive (camera zooms out / in with altitude)
 - B: fire (hold for autofire)
 - SELECT: cycle weapon (straight bolts / 3-way spread; top-centre icons show it: 1 = straight, 3 = spread)
-- START: pause / resume (pause shows a world map + red you-dot).
+- START: pause / resume (pause shows a bigger 96x40 world map + red you-dot).
+  L / R in pause: zoom map out / in (4 levels, local to whole world).
   START on game over = restart the run.
 - A: continue after MISSION DONE stats
 

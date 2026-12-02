@@ -20,81 +20,86 @@ int world_cell_is_land(int cx, int cy) {
     return t > 3;
 }
 
+void world_update_window(s32 px, s32 py) {
+    (void)px;
+    (void)py;
+}
+
+void world_window_origin(s32 *ox, s32 *oy) {
+    *ox = 0;
+    *oy = 0;
+}
+
 #else  // Kenney prefab path: material clusters -> edge-tile coastlines
 
 #include "world_tiles.h"
 
-#define LCELLS 256
 #define VIEW_CELLS 64
+#define WCACHE     (VIEW_CELLS + 2) // window + 1-cell halo for coast lookups
 
-// Scratch arrays only used during boot-time world_init(): placed in EWRAM
-// so we don't permanently tie up 8 KB of 32 KB fast IWRAM.
-static u8 EWRAM_BSS mat[LCELLS * LCELLS];
-static u8 EWRAM_BSS field[LCELLS * LCELLS];
-static u32 rng_state;
+// Nothing is stored: every cell material is a deterministic hash of (x, y).
+// Only a 66x66 material cache for the live window sits in EWRAM.
+static u32 gen_seed;
+static u8 EWRAM_BSS wmat[WCACHE * WCACHE];
 
-static const u8 grass_pf[] = {
-    P_GRASS_ISLAND, P_GRASS_ISLAND_M, P_FOREST_ISLAND, P_FOREST_ISLAND_M
-};
-static const u8 sand_pf[] = { P_SAND_ISLAND, P_SAND_ISLAND_M };
+// Sliding 64x64-cell VRAM window over the WORLD_CELLS grid.
+static int win_cx = -1;
+static int win_cy = -1;
 
-static inline u32 rnd(void) {
-    rng_state = rng_state * 1664525u + 1013904223u;
-    return rng_state >> 16;
+// Fast integer hash of cell coords + seed (mults + xor-shift, no division).
+static inline u32 cell_hash(int x, int y) {
+    u32 h = (u32)x * 374761393u + (u32)y * 668265263u + gen_seed * 1442695041u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    return h;
 }
 
-static inline int rndn(u32 n) {
-    return (int)((rnd() * n) >> 16);
+// Single-octave value noise, lattice every 16 cells, output 0..255.
+// All integer: bilinear weights in 0..240, shifts only, no division.
+static inline int vnoise(int x, int y) {
+    int lx = x >> 4;
+    int ly = y >> 4;
+    int fx = (x & 15) << 4;
+    int fy = (y & 15) << 4;
+    int a = (int)(cell_hash(lx, ly) >> 24);
+    int b = (int)(cell_hash(lx + 1, ly) >> 24);
+    int c = (int)(cell_hash(lx, ly + 1) >> 24);
+    int d = (int)(cell_hash(lx + 1, ly + 1) >> 24);
+    int ab = a + (((b - a) * fx) >> 8);
+    int cd = c + (((d - c) * fx) >> 8);
+    return ab + (((cd - ab) * fy) >> 8);
 }
 
-static inline int wrap_cell(int v) {
-    return (v + LCELLS) & (LCELLS - 1);
-}
+#define MAT_AT(x, y) world_material((x), (y))
 
-// Stamp material, not tiles: overlapping chunks merge naturally with no
-// internal foam stripes. Ponds (merge=0) can cut water holes into land.
-static void stamp(int p, int x, int y, int merge) {
-    for (int py = 0; py < PREFAB_H; py++) {
-        int cy = wrap_cell(y + py) * LCELLS;
-        for (int px = 0; px < PREFAB_W; px++) {
-            int cx = wrap_cell(x + px);
-            u8 m = WORLD_PREFAB_MAT[p][py * PREFAB_W + px];
-            if (merge && mat[cy + cx] != MAT_WATER && m == MAT_WATER) {
-                continue; // preserve existing land
-            }
-            mat[cy + cx] = m;
+static inline u8 world_material(int x, int y) {
+    // 3-cell deep ocean border: the finite edge reads as open sea.
+    if (x < 3 || y < 3 || x >= WORLD_CELLS - 3 || y >= WORLD_CELLS - 3) {
+        return MAT_WATER;
+    }
+    // Guaranteed forested spawn island at world centre (r = 10 cells).
+    {
+        int dx = x - WORLD_CELLS / 2;
+        int dy = y - WORLD_CELLS / 2;
+        if (dx * dx + dy * dy < 100) {
+            return ((dx * dx + dy * dy) < 16) ? MAT_FOREST : MAT_GRASS;
         }
     }
+    int n = vnoise(x, y);
+    if (n < 160) return MAT_WATER;   // ~62% ocean
+    if (n < 170) return MAT_SAND;    // thin beaches
+    if ((cell_hash(x >> 1, y >> 1) >> 24) > 168) return MAT_FOREST;
+    return MAT_GRASS;
 }
 
-// Random-walk cluster: produces islets, medium islands, or continents.
-static void cluster(int cx, int cy, int n, int sand) {
-    int x = cx, y = cy;
-    for (int k = 0; k < n; k++) {
-        int p;
-        if (sand) {
-            p = (rndn(4) == 0) ? grass_pf[rndn(4)] : sand_pf[rndn(2)];
-        } else {
-            p = (rndn(6) == 0) ? sand_pf[rndn(2)] : grass_pf[rndn(4)];
-        }
-        stamp(p, x, y, 1);
-        if ((k & 3) == 3) {
-            x = cx;
-            y = cy; // prevent long thin snakes
-        } else {
-            x = wrap_cell(x + rndn(5) - 2);
-            y = wrap_cell(y + rndn(5) - 2);
-        }
-    }
-}
-
-// Water-neighbour bitmask: N=1, E=2, S=4, W=8.
-static inline int water_mask(int x, int y) {
+// Water-neighbour bitmask over the live cache: N=1, E=2, S=4, W=8.
+// (wx, wy) are cache coords 1..64; halo ring holds the neighbours.
+static inline int water_mask_cache(int wx, int wy) {
     int mask = 0;
-    if (mat[wrap_cell(y - 1) * LCELLS + x] == MAT_WATER) mask |= 1;
-    if (mat[y * LCELLS + wrap_cell(x + 1)] == MAT_WATER) mask |= 2;
-    if (mat[wrap_cell(y + 1) * LCELLS + x] == MAT_WATER) mask |= 4;
-    if (mat[y * LCELLS + wrap_cell(x - 1)] == MAT_WATER) mask |= 8;
+    if (wmat[(wy - 1) * WCACHE + wx] == MAT_WATER) mask |= 1;
+    if (wmat[wy * WCACHE + wx + 1] == MAT_WATER) mask |= 2;
+    if (wmat[(wy + 1) * WCACHE + wx] == MAT_WATER) mask |= 4;
+    if (wmat[wy * WCACHE + wx - 1] == MAT_WATER) mask |= 8;
     return mask;
 }
 
@@ -110,102 +115,155 @@ static u8 coast_tile(int m, int mask) {
     return WORLD_EDGE_TILES[m][0]; // interior flat
 }
 
-// Sliding 64x64-cell VRAM window over the 256x256 grid.
-static int win_cx = -1;
-static int win_cy = -1;
-
 void world_init(u32 seed) {
     dma3_copy16(BG_PAL, WORLD_TPAL, WORLD_TPAL_N);
     dma3_copy16(VRAM, WORLD_TSET, WORLD_TSET_NTILES * 32); // charblock 0
+    gen_seed = seed ? seed : 0x9e3779b9u;
+    win_cx = -1; // force full material resolve on first world_update_window()
+    win_cy = -1;
 
-    rng_state = seed * 2654435761u + 0x9e3779b9u;
-    dma3_fill32(mat, 0, sizeof(mat) / 4); // MAT_WATER == 0
-
-    // Guaranteed forested spawn area at world centre.
-    stamp(P_FOREST_ISLAND, 127, 127, 1);
-    stamp(P_GRASS_ISLAND_M, 125, 127, 1);
-    stamp(P_GRASS_ISLAND, 129, 127, 1);
-
-    // Continents, medium islands, and small islets (scaled for 256x256).
-    for (int c = 0; c < 24; c++) {
-        cluster(rndn(LCELLS), rndn(LCELLS), 12 + rndn(13), rndn(3) == 0);
-    }
-    for (int i = 0; i < 120; i++) {
-        cluster(rndn(LCELLS), rndn(LCELLS), 3 + rndn(4), rndn(3) == 0);
-    }
-    for (int i = 0; i < 180; i++) {
-        int p = (rndn(3) == 0) ? sand_pf[rndn(2)] : grass_pf[rndn(4)];
-        stamp(p, rndn(LCELLS), rndn(LCELLS), 1);
-    }
-    // Lakes/ponds cut into land (or tiny islets out at sea).
-    for (int i = 0; i < 48; i++) {
-        stamp(rndn(2) ? P_GRASS_POND : P_SAND_POND,
-              rndn(LCELLS), rndn(LCELLS), 0);
-    }
-
-    // Finite world: 3-cell deep ocean border so edges read as a boundary.
-    for (int b = 0; b < 3; b++) {
-        for (int i = 0; i < LCELLS; i++) {
-            mat[b * LCELLS + i] = MAT_WATER;
-            mat[(LCELLS - 1 - b) * LCELLS + i] = MAT_WATER;
-            mat[i * LCELLS + b] = MAT_WATER;
-            mat[i * LCELLS + LCELLS - 1 - b] = MAT_WATER;
-        }
-    }
-
-    // Resolve materials to tiles for the whole 256x256 grid (one-time boot
-    // cost; the streaming window below copies from `field`, no re-resolve).
-    for (int y = 0; y < LCELLS; y++) {
-        for (int x = 0; x < LCELLS; x++) {
-            int i = y * LCELLS + x;
-            int m = mat[i];
-            if (m == MAT_WATER) {
-                field[i] = water_mask(x, y)
-                    ? ((rnd() & 1u) ? T_SHALLOW_WATER_0 : T_SHALLOW_WATER_1)
-                    : ((rnd() & 1u) ? T_WATER_0 : T_WATER_1);
-            } else {
-                field[i] = coast_tile(m, water_mask(x, y));
-                if (m == MAT_FOREST && field[i] == T_TREE_0 && rndn(3) != 0) {
-                    field[i] = T_GRASS_FLAT; // scattered trees, not solid blocks
-                }
-            }
-        }
-    }
-    win_cx = -1; // force full window copy on first world_update_window()
+    // Nothing to precompute: materials hash from (x, y) on demand.
+    // The first world_update_window() call resolves + copies the window.
+    (void)seed;
 }
 
-static void copy_window(void) {
-    // Affine map: 1 byte per 8x8 GBA tile, 2 logical 16x16 cells per halfword row.
+// Resolve one cache cell to its coast/interior tile, reading neighbours
+// from the wmat cache (cache coords include the 1-cell halo).
+static inline u8 resolve_cache_cell(int wx, int wy, int cell_x, int cell_y) {
+    int m = wmat[wy * WCACHE + wx];
+    if (m == MAT_WATER) {
+        // Shallow next to land? Reuse hash LSB instead of rnd() (deterministic).
+        return water_mask_cache(wx, wy)
+            ? (((cell_hash(cell_x, cell_y) & 1u)) ? T_SHALLOW_WATER_0 : T_SHALLOW_WATER_1)
+            : (((cell_hash(cell_y, cell_x) & 1u)) ? T_WATER_0 : T_WATER_1);
+    }
+    u8 t = coast_tile((u8)m, water_mask_cache(wx, wy));
+    if (m == MAT_FOREST && t == T_TREE_0 &&
+        ((cell_hash(cell_x + 7, cell_y + 3) & 3u) != 0)) {
+        t = T_GRASS_FLAT; // scattered trees, not solid blocks
+    }
+    return t;
+}
+
+static inline void write_vram_cell(int vx, int vy, u8 tile) {
     volatile u16 *map = VRAM + (8 * 0x800) / 2; // screenblock 8
-    for (int y = 0; y < VIEW_CELLS; y++) {
-        int row = (2 * y) * (WORLD_TILES / 2);
-        int fy = (win_cy + y) * LCELLS + win_cx;
-        for (int x = 0; x < VIEW_CELLS; x++) {
-            int base = field[fy + x] * 4;
-            int w0 = row + x;
-            map[w0] = (u16)(base | ((base + 1) << 8));
-            map[w0 + WORLD_TILES / 2] = (u16)((base + 2) | ((base + 3) << 8));
+    int base = (int)tile * 4;
+    int w0 = (2 * vy) * (WORLD_TILES / 2) + vx;
+    map[w0] = (u16)(base | ((base + 1) << 8));
+    map[w0 + WORLD_TILES / 2] = (u16)((base + 2) | ((base + 3) << 8));
+}
+
+// Fill wmat cache rect [cx0,cx1) x [cy0,cy1) (cache coords) from the hash.
+static void fill_materials(int cx0, int cy0, int cx1, int cy1) {
+    for (int cy = cy0; cy < cy1; cy++) {
+        int cell_y = win_cy + cy - 1;
+        for (int cx = cx0; cx < cx1; cx++) {
+            wmat[cy * WCACHE + cx] = world_material(win_cx + cx - 1, cell_y);
         }
     }
+}
+
+// Resolve + write VRAM rect [vx0,vx1) x [vy0,vy1) (window coords).
+static void write_tiles(int vx0, int vy0, int vx1, int vy1) {
+    for (int vy = vy0; vy < vy1; vy++) {
+        for (int vx = vx0; vx < vx1; vx++) {
+            int cell_x = win_cx + vx;
+            int cell_y = win_cy + vy;
+            u8 t = resolve_cache_cell(vx + 1, vy + 1, cell_x, cell_y);
+            write_vram_cell(vx, vy, t);
+        }
+    }
+}
+
+static void copy_window_full(void) {
+    fill_materials(0, 0, WCACHE, WCACHE);
+    write_tiles(0, 0, VIEW_CELLS, VIEW_CELLS);
 }
 
 void world_update_window(s32 px, s32 py) {
     // Player cell, desired window centred on it, clamped to the grid.
     int pcx = (int)(px >> 12); // world px (8.8) -> 16px cells
     int pcy = (int)(py >> 12);
-    if (pcx < 0) pcx = 0; else if (pcx >= LCELLS) pcx = LCELLS - 1;
-    if (pcy < 0) pcy = 0; else if (pcy >= LCELLS) pcy = LCELLS - 1;
-    int dx = pcx - (VIEW_CELLS / 2);
-    int dy = pcy - (VIEW_CELLS / 2);
-    if (dx < 0) dx = 0; else if (dx > LCELLS - VIEW_CELLS) dx = LCELLS - VIEW_CELLS;
-    if (dy < 0) dy = 0; else if (dy > LCELLS - VIEW_CELLS) dy = LCELLS - VIEW_CELLS;
-    // Hysteresis: only re-copy when >8 cells off-centre (avoids per-frame VRAM churn).
-    if (win_cx < 0 || dx - win_cx > 8 || win_cx - dx > 8 ||
-        dy - win_cy > 8 || win_cy - dy > 8) {
-        win_cx = dx;
-        win_cy = dy;
-        copy_window();
+    if (pcx < 0) pcx = 0; else if (pcx >= WORLD_CELLS) pcx = WORLD_CELLS - 1;
+    if (pcy < 0) pcy = 0; else if (pcy >= WORLD_CELLS) pcy = WORLD_CELLS - 1;
+    int nx = pcx - (VIEW_CELLS / 2);
+    int ny = pcy - (VIEW_CELLS / 2);
+    if (nx < 0) nx = 0; else if (nx > WORLD_CELLS - VIEW_CELLS) nx = WORLD_CELLS - VIEW_CELLS;
+    if (ny < 0) ny = 0; else if (ny > WORLD_CELLS - VIEW_CELLS) ny = WORLD_CELLS - VIEW_CELLS;
+    if (win_cx < 0) {
+        win_cx = nx;
+        win_cy = ny;
+        copy_window_full();
+        return;
     }
+    int dx = nx - win_cx;
+    int dy = ny - win_cy;
+    // Hysteresis: only re-copy when >8 cells off-centre.
+    if (dx <= 8 && dx >= -8 && dy <= 8 && dy >= -8) return;
+    if (dx >= VIEW_CELLS || dx <= -VIEW_CELLS ||
+        dy >= VIEW_CELLS || dy <= -VIEW_CELLS) {
+        win_cx = nx;
+        win_cy = ny;
+        copy_window_full();
+        return;
+    }
+    // Shift the material cache, recompute only newly exposed strips.
+    if (dy != 0) {
+        if (dy > 0) {
+            for (int r = 0; r < WCACHE - dy; r++) {
+                for (int c = 0; c < WCACHE; c++) wmat[r * WCACHE + c] = wmat[(r + dy) * WCACHE + c];
+            }
+        } else {
+            for (int r = WCACHE - 1; r >= -dy; r--) {
+                for (int c = 0; c < WCACHE; c++) wmat[r * WCACHE + c] = wmat[(r + dy) * WCACHE + c];
+            }
+        }
+    }
+    if (dx != 0) {
+        for (int r = 0; r < WCACHE; r++) {
+            if (dx > 0) {
+                for (int c = 0; c < WCACHE - dx; c++) wmat[r * WCACHE + c] = wmat[r * WCACHE + c + dx];
+            } else {
+                for (int c = WCACHE - 1; c >= -dx; c--) wmat[r * WCACHE + c] = wmat[r * WCACHE + c + dx];
+            }
+        }
+    }
+    win_cx = nx;
+    win_cy = ny;
+    // Newly exposed cache strips (halo included): recompute materials.
+    if (dy > 0)      fill_materials(0, WCACHE - dy, WCACHE, WCACHE);
+    else if (dy < 0) fill_materials(0, 0, WCACHE, -dy);
+    if (dx > 0)      fill_materials(WCACHE - dx, 0, WCACHE, WCACHE);
+    else if (dx < 0) fill_materials(0, 0, -dx, WCACHE);
+    // Shift VRAM rows/cols to match, then write newly exposed tile strips.
+    {
+        volatile u16 *map = VRAM + (8 * 0x800) / 2;
+        if (dy != 0) {
+            int dr = 2 * dy; // halfword-rows per cell row
+            if (dy > 0) {
+                for (int r = 0; r < 128 - dr; r++) {
+                    for (int c = 0; c < 64; c++) map[r * 64 + c] = map[(r + dr) * 64 + c];
+                }
+            } else {
+                for (int r = 127; r >= -dr; r--) {
+                    for (int c = 0; c < 64; c++) map[r * 64 + c] = map[(r + dr) * 64 + c];
+                }
+            }
+        }
+        if (dx != 0) {
+            for (int r = 0; r < 128; r++) {
+                if (dx > 0) {
+                    for (int c = 0; c < 64 - dx; c++) map[r * 64 + c] = map[r * 64 + c + dx];
+                } else {
+                    for (int c = 63; c >= -dx; c--) map[r * 64 + c] = map[r * 64 + c + dx];
+                }
+            }
+        }
+    }
+    if (dy > 0)      write_tiles(0, VIEW_CELLS - dy, VIEW_CELLS, VIEW_CELLS);
+    else if (dy < 0) write_tiles(0, 0, VIEW_CELLS, -dy);
+    if (dx > 0)      write_tiles(VIEW_CELLS - dx, 0, VIEW_CELLS, VIEW_CELLS);
+    else if (dx < 0) write_tiles(0, 0, -dx, VIEW_CELLS);
 }
 
 void world_window_origin(s32 *ox, s32 *oy) {
@@ -216,8 +274,8 @@ void world_window_origin(s32 *ox, s32 *oy) {
 }
 
 int world_cell_is_land(int cx, int cy) {
-    if ((unsigned)cx >= (unsigned)LCELLS || (unsigned)cy >= (unsigned)LCELLS) return 0;
-    return mat[cy * LCELLS + cx] != MAT_WATER;
+    if (cx < 0 || cy < 0 || cx >= WORLD_CELLS || cy >= WORLD_CELLS) return 0;
+    return world_material(cx, cy) != MAT_WATER;
 }
 
 #endif

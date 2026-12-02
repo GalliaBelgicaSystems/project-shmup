@@ -3,9 +3,11 @@
 
 #define WORLD_TILES 128                 // map is 128x128 bytes (8x8 GBA tiles)
 #define WORLD_PX    (WORLD_TILES * 8)   // = 1024 px visible tile window
-// Finite huge world: 256x256 logical cells of 16px = 4096x4096 px.
-// Only a 64x64-cell window lives in VRAM; world.c streams it as you fly.
-#define WORLD_CELLS 256
+// Finite huge world: 6144x6144 logical cells of 16px = 98304x98304 px
+// (~10 min to fly across at full speed). Nothing is stored: cell materials
+// are a deterministic hash of (x, y, seed), resolved on demand. Only a
+// 64x64-cell window lives in VRAM; world.c streams it as you fly.
+#define WORLD_CELLS 6144
 #define WORLD_W_PX  (WORLD_CELLS * 16)
 #define WORLD_W_SUB (WORLD_W_PX << 8)
 

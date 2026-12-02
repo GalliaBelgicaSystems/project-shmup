@@ -77,15 +77,21 @@
 #define ST_PLAY            1
 #define ST_FINISHED        2
 #define ST_PAUSED          3
-// Minimap: 8x4 OBJ tiles (64x32 px) + 1 red-dot tile, drawn on pause.
-#define MAP_TILES_W        8
-#define MAP_TILES_H        4
+// Minimap: 12x5 OBJ tiles (96x40 px) + 1 red-dot tile, drawn on pause.
+// Slots 46..105 (map), 106 (dot), 107..112 (PAUSED), 113..117 (START hint).
+// Altitude bar (46..61) + weapon/pickup/text slots are borrowed in pause.
+#define MAP_TILES_W        12
+#define MAP_TILES_H        5
 #define MAP_TILE_BASE      80
-#define MAP_DOT_TILE       112
-#define MAP_SPR            84   // 32 sprites: 84..115
-#define MAP_DOT_SPR        116
-#define MAP_X0             88
-#define MAP_Y0             64
+#define MAP_DOT_TILE       140
+#define MAP_SPR            46
+#define MAP_DOT_SPR        106
+#define MAP_TEXT_SPR       107
+#define MAP_HINT_SPR       113
+#define MAP_X0             72
+#define MAP_Y0             58
+// L/R zoom: cells per map pixel (uniform, all even for shift taps).
+#define MAP_ZOOM_LEVELS    4
 #define INTRO_LEVEL_FRAMES 120  // "LEVEL X" shown
 #define INTRO_COUNT_FRAMES 60   // each of "3", "2", "1"
 #define INTRO_GO_FRAMES    60   // "GO!" shown
@@ -379,7 +385,12 @@ static void build_tiles(void) {
 }
 
 static void spawn_pickups_at(s32 px, s32 py);
-void game_build_map_tiles(void);
+void game_build_map_tiles(s32 px, s32 py);
+// Pause-map state (defined with the banner code below; tentative here
+// so game_update can read/write it before its definition point).
+static int map_zoom = 1;
+static int map_view_ox, map_view_oy;
+static int map_dot_x, map_dot_y;
 
 static void tint_level_palette(int lvl) {
     // New palette per map: small per-channel shifts on BG slots 1..31, clamped.
@@ -832,7 +843,19 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         return 0;
     }
     if (state == ST_PAUSED) {
-        // Equipment/map pause: START or B resumes (edge-triggered).
+        // Equipment/map pause: L/R zooms the map, START or B resumes.
+        if ((keys & KEY_L) && !(prev_keys & KEY_L)) {
+            if (map_zoom < MAP_ZOOM_LEVELS - 1) {
+                map_zoom++;
+                game_build_map_tiles(p->px, p->py);
+            }
+        }
+        if ((keys & KEY_R) && !(prev_keys & KEY_R)) {
+            if (map_zoom > 0) {
+                map_zoom--;
+                game_build_map_tiles(p->px, p->py);
+            }
+        }
         if (((keys & KEY_START) && !(prev_keys & KEY_START)) ||
             ((keys & KEY_B) && !(prev_keys & KEY_B))) {
             state = ST_PLAY;
@@ -844,7 +867,7 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         // Enter pause: freeze sim, build the minimap tiles once.
         state = ST_PAUSED;
         prev_keys = keys;
-        game_build_map_tiles();
+        game_build_map_tiles(p->px, p->py);
         return 0;
     }
     // SELECT cycles weapon on press edge.
@@ -1055,20 +1078,68 @@ static inline int utoa_divfree(char *buf, unsigned v) {
     return n;
 }
 
-// Build the pause minimap tiles from the material grid (called on pause entry).
-// 256x256 logical cells -> 64x32 px (each pixel covers 4x8 cells, sparsely
-// sampled). Water = blue (10), land = white (15). Runs once per pause.
-void game_build_map_tiles(void) {
+// (Pause-map state is declared near the top; zoom step + view builder follow.)
+
+static inline int map_zoom_step(int z) {
+    if (z <= 0) return 1;
+    if (z == 1) return 8;
+    if (z == 2) return 32;
+    return 160; // whole 6144-cell world fits: 96*160 x 40*160
+}
+
+// Division-free: how many whole steps fit in v (v >= 0).
+static inline int div_step(int v, int step) {
+    int q = 0;
+    while (v >= step) {
+        v -= step;
+        q++;
+    }
+    return q;
+}
+
+// Build the pause minimap tiles (called on pause entry + L/R zoom change).
+// Each pixel covers stepX x stepY cells, two taps ORed (catches islands
+// at far zoom). Water = blue (10), land = white (15).
+void game_build_map_tiles(s32 px, s32 py) {
+    int step = map_zoom_step(map_zoom);
+    int pcx = (int)(px >> 12); // world px (8.8) -> 16px cells
+    int pcy = (int)(py >> 12);
+    if (pcx < 0) pcx = 0; else if (pcx >= WORLD_CELLS) pcx = WORLD_CELLS - 1;
+    if (pcy < 0) pcy = 0; else if (pcy >= WORLD_CELLS) pcy = WORLD_CELLS - 1;
+    int w = MAP_TILES_W * 8;
+    int h = MAP_TILES_H * 8;
+    int ox = pcx - (w / 2) * step;
+    int oy = pcy - (h / 2) * step;
+    int lox = WORLD_CELLS - w * step;
+    int loy = WORLD_CELLS - h * step;
+    if (lox <= 0) ox = lox >> 1;
+    else {
+        if (ox < 0) ox = 0;
+        else if (ox > lox) ox = lox;
+    }
+    if (loy <= 0) oy = loy >> 1;
+    else {
+        if (oy < 0) oy = 0;
+        else if (oy > loy) oy = loy;
+    }
+    map_view_ox = ox;
+    map_view_oy = oy;
+    map_dot_x = div_step(pcx - ox, step);
+    map_dot_y = div_step(pcy - oy, step);
+    if (map_dot_x < 0) map_dot_x = 0; else if (map_dot_x >= w) map_dot_x = w - 1;
+    if (map_dot_y < 0) map_dot_y = 0; else if (map_dot_y >= h) map_dot_y = h - 1;
+    int hx = step >> 1;
+    int hy = step >> 1;
     for (int ty = 0; ty < MAP_TILES_H; ty++) {
         for (int tx = 0; tx < MAP_TILES_W; tx++) {
             int tile = MAP_TILE_BASE + ty * MAP_TILES_W + tx;
-            for (int py = 0; py < 8; py++) {
-                int cell_y0 = (ty * 8 + py) * 8;
-                for (int px = 0; px < 8; px++) {
-                    int cell_x = (tx * 8 + px) * 4;
+            for (int py8 = 0; py8 < 8; py8++) {
+                int cell_y0 = oy + (ty * 8 + py8) * step;
+                for (int px8 = 0; px8 < 8; px8++) {
+                    int cell_x = ox + (tx * 8 + px8) * step;
                     int land = world_cell_is_land(cell_x, cell_y0) ||
-                               world_cell_is_land(cell_x + 2, cell_y0 + 4);
-                    tile_plot(tile, px, py, land ? 15 : 10);
+                               world_cell_is_land(cell_x + hx, cell_y0 + hy);
+                    tile_plot(tile, px8, py8, land ? 15 : 10);
                 }
             }
         }
@@ -1265,29 +1336,27 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         int next = draw_text_raw(TEXT_SPR, 128, 120, 70, s);
         hide_sprites(next, 128);
     } else if (paused) {
-        // Pause equipment/map screen: PAUSED header, 64x32 minimap,
-        // red you-dot, blinking resume hint. Slots 71..76 header,
-        // 84..115 map, 116 dot, 117..127 hint.
-        int s = draw_text_raw(WEAPON_SPR, MAP_SPR, 120, 36, "PAUSED");
-        hide_sprites(s, MAP_SPR);
+        // Pause equipment/map screen: PAUSED header, 96x40 minimap,
+        // red you-dot, blinking resume hint, L/R zoom (built on change).
+        // Slots 46..105 map (altitude bar borrowed), 106 dot,
+        // 107..112 header, 113..117 hint.
+        int s = draw_text_raw(MAP_TEXT_SPR, MAP_HINT_SPR, 120, 38, "PAUSED");
+        hide_sprites(s, MAP_HINT_SPR);
         for (int i = 0; i < MAP_TILES_W * MAP_TILES_H; i++) {
-            int tx = i & 7;
-            int ty = i >> 3;
+            int tx = i % MAP_TILES_W;
+            int ty = i / MAP_TILES_W;
             oam_set(MAP_SPR + i, MAP_X0 + tx * 8, MAP_Y0 + ty * 8,
                     MAP_TILE_BASE + i, ATTR1_SIZE_8, 0, 0);
         }
-        int wx = (p->px >> 8) >> 6;   // 0..63: 4096 world px -> map px
-        int wy = (p->py >> 8) >> 7;   // 0..31: 4096 world px -> map px
-        if (wx < 0) wx = 0; else if (wx > 63) wx = 63;
-        if (wy < 0) wy = 0; else if (wy > 31) wy = 31;
-        oam_set(MAP_DOT_SPR, MAP_X0 + wx - 4, MAP_Y0 + wy - 4,
+        oam_set(MAP_DOT_SPR, MAP_X0 + map_dot_x - 4, MAP_Y0 + map_dot_y - 4,
                 MAP_DOT_TILE, ATTR1_SIZE_8, 0, 0);
         if ((frame >> 4) & 1u) {
-            s = draw_text_raw(117, 128, 120, 112, "PRESS START");
-            hide_sprites(s, 128);
+            s = draw_text_raw(MAP_HINT_SPR, 118, 120, 116, "START");
+            hide_sprites(s, 118);
         } else {
-            hide_sprites(117, 128);
+            hide_sprites(MAP_HINT_SPR, 118);
         }
+        hide_sprites(118, 128);
     } else if (finished) {
         char l1[24], l2[20], l3[16], l4[16];
         build_level_line(l1, level, 1);

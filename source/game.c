@@ -15,8 +15,10 @@
 //   71..73 : weapon indicator (8x8 bullet icons, palbank 0, prio 0): 1 icon = straight, 3 = spread
 //   74..78 : heal pickups (blue P crate, 16x16, palbank 0, prio 1)
 //   79..83 : pickup arrows (16x16 affine groups 1..5, palbank 0, prio 0)
-//   84..127: banner text (8x8 letters/digits, prio 0); during LEVEL FINISHED
+//   84..127: banner text (8x8 letters/digits, prio 0); during MISSION DONE
 //            sprites 71..83 are reused as text overflow (weapon/pickups hidden)
+//   pause map: 9x5 tiles in 72..116, blinking you-dot in 71 (lowest slot =
+//            on top), PAUSED in 117..122, START hint in 123..127
 //
 // OBJ tiles 16..50 and palette slots 5..11, 15 belong to this module;
 // jet art keeps tiles 0..15 and palette slots 0..4.
@@ -77,18 +79,21 @@
 #define ST_PLAY            1
 #define ST_FINISHED        2
 #define ST_PAUSED          3
-// Minimap: 12x5 OBJ tiles (96x40 px) + 1 red-dot tile, drawn on pause.
-// Slots 46..105 (map), 106 (dot), 107..112 (PAUSED), 113..117 (START hint).
-// Altitude bar (46..61) + weapon/pickup/text slots are borrowed in pause.
-#define MAP_TILES_W        12
+// Minimap: 9x5 OBJ tiles (72x40 px) + 1 red-dot tile, drawn on pause.
+// All inside slots 71..127 so resume is safe (weapon/pickup/arrow slots
+// are rewritten in play, 84..127 hidden). Dot MUST use the lowest slot:
+// same-priority sprites with lower OAM index render on top, so the dot
+// (71) draws over the map tiles (72..116). Then 117..122 (PAUSED),
+// 123..127 (START hint).
+#define MAP_TILES_W        9
 #define MAP_TILES_H        5
 #define MAP_TILE_BASE      80
 #define MAP_DOT_TILE       140
-#define MAP_SPR            46
-#define MAP_DOT_SPR        106
-#define MAP_TEXT_SPR       107
-#define MAP_HINT_SPR       113
-#define MAP_X0             72
+#define MAP_SPR            72
+#define MAP_DOT_SPR        71
+#define MAP_TEXT_SPR       117
+#define MAP_HINT_SPR       123
+#define MAP_X0             84
 #define MAP_Y0             58
 // L/R zoom: cells per map pixel (uniform, all even for shift taps).
 #define MAP_ZOOM_LEVELS    4
@@ -1348,15 +1353,19 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
             oam_set(MAP_SPR + i, MAP_X0 + tx * 8, MAP_Y0 + ty * 8,
                     MAP_TILE_BASE + i, ATTR1_SIZE_8, 0, 0);
         }
-        oam_set(MAP_DOT_SPR, MAP_X0 + map_dot_x - 4, MAP_Y0 + map_dot_y - 4,
-                MAP_DOT_TILE, ATTR1_SIZE_8, 0, 0);
+        // Blinking red you-dot, drawn above the map (lowest OAM slot wins).
         if ((frame >> 4) & 1u) {
-            s = draw_text_raw(MAP_HINT_SPR, 118, 120, 116, "START");
-            hide_sprites(s, 118);
+            oam_set(MAP_DOT_SPR, MAP_X0 + map_dot_x - 4, MAP_Y0 + map_dot_y - 4,
+                    MAP_DOT_TILE, ATTR1_SIZE_8, 0, 0);
         } else {
-            hide_sprites(MAP_HINT_SPR, 118);
+            oam_buf[MAP_DOT_SPR].attr0 = ATTR0_HIDE;
         }
-        hide_sprites(118, 128);
+        if ((frame >> 5) & 1u) {
+            s = draw_text_raw(MAP_HINT_SPR, 128, 120, 116, "START");
+            hide_sprites(s, 128);
+        } else {
+            hide_sprites(MAP_HINT_SPR, 128);
+        }
     } else if (finished) {
         char l1[24], l2[20], l3[16], l4[16];
         build_level_line(l1, level, 1);

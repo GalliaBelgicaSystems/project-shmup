@@ -48,3 +48,15 @@ static inline const char *faction_name(int f) {
     if (f == FACTION_GREEN) return "GREEN";
     return "FREE";
 }
+// ── Archipelago identity layer (above the noise terrain, no storage)
+// 9 named regions (2048-cell blocks, 3x3; [4] is the FREE HARBOR starter)
+// and 12 hand-authored atolls (guaranteed land + beach ring) that give the
+// map real islands with names. Atolls override noise inside world_material;
+// everything else (streaming, map, sites) reads the same function.
+#define REGION_COUNT 9
+#define ATOLL_COUNT 12
+int world_region_id(int cx, int cy);        // 0..8
+const char *world_region_name(int id);
+int world_region_threat(int cx, int cy);    // 0 calm .. 2 hot (RED ground)
+int world_atoll_at(int cx, int cy);         // atoll index or -1
+const char *world_atoll_name(int i);

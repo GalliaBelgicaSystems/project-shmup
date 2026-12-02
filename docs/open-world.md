@@ -14,6 +14,22 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
 - Terrain: prefab Kenney coast tiles (grass/sand/forest), shallow water near
   land, scattered trees, guaranteed forested spawn island at world centre.
 
+### Archipelago identity (above the noise terrain, no storage)
+- 9 named regions (2048-cell blocks, 3x3): WEST GYRE, NORTH SWELL, EAST
+  GYRE, GREEN VEIL, FREE HARBOR (starter), RED REACH, SOUTH SWELL, AZURE
+  CHAIN, STILL EYE. Owner/threat read the territory layer, so region 4's
+  FREE ground always matches the white map paint.
+- 12 hand-authored atolls with real land + sand rings (GULL REST, SALT
+  CROWN, EMBER KEYS, PALE SOUND, IRON SHOALS, MIST RANKS, HOLLOW BAY, FAR
+  LIGHT, CORAL GATE, WHITE WAKE, BLACK REEF, DUNE MARK) override the noise
+  inside `world_material` — same function feeds streaming, map and sites.
+- Felt in-game: GTA zone popups (atoll name inside, region on change,
+  never stomps a live toast), RED (threat-2) ground adds +1 hostile to the
+  spawn cap, board RECON/RECOVER prefers the giver's region, every site
+  stores its region for local contracts. Nothing saved (all derivable).
+- Still missing: shaped landmasses beyond atolls (stamped prefab islands),
+  cities/airfields/roads, settlements, region-dependent prices/pay.
+
 ### Flight — hybrid helicopter
 - Dpad thrusts (8-way, diagonals normalized), velocity drags toward hover,
   per-axis cap; terminal speed ~= old full speed. Drift/overshoot possible.

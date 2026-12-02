@@ -70,6 +70,7 @@ void locations_init(u32 seed) {
         }
         locs[i].flags = 0;
         locs[i].faction = (u8)world_territory_owner(cx, cy);
+        locs[i].region = (u8)world_region_id(cx, cy);
         loc_n++;
     }
 }

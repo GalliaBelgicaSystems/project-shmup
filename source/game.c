@@ -97,6 +97,7 @@
 #define ST_GARAGE          4
 #define ST_BOARD           5
 // Step 3 contracts (mission board at BASE sites, run-scoped, no save yet).
+// Archipelago watch (region/atoll entry toasts, last seen; -1 = none yet).
 #define MST_DESTROY        0   // kill N drones anywhere
 #define MST_RECON          1   // discover target site
 #define MST_RECOVER        2   // loot target CACHE/WRECK
@@ -246,6 +247,8 @@ static int mission_needed;
 static int mission_reward;
 static int mission_giver;
 static int board_offer;       // offer type while board open, -1 = show active
+static int last_region;
+static int last_atoll;
 static int board_target;
 static int board_needed;
 static int board_reward;
@@ -572,6 +575,8 @@ static void clear_field(void) {
     board_target = -1;
     board_needed = DESTROY_NEED;
     board_reward = RW_DESTROY;
+    last_region = -1;
+    last_atoll = -1;
     cargo_n = 0;
     has_magnet = 0;
     has_belt = 0;
@@ -724,7 +729,9 @@ static inline void spawn_enemy(s32 px, s32 py) {
     // Hostiles orbit the player (cap grows by one while wanted).
     if (--spawn_timer <= 0) {
         spawn_timer = SPAWN_EVERY;
-        int cap = SPAWN_CAP + (heat > 0 ? 1 : 0);
+        // RED ground is hot: threat-2 territory adds a hostile to the cap.
+        int hot = world_region_threat((int)(px >> 12), (int)(py >> 12)) >= 2;
+        int cap = SPAWN_CAP + (heat > 0 ? 1 : 0) + (hot ? 1 : 0);
         int hostile_n = 0;
         for (int k = 0; k < MAX_ENEMIES; k++) {
             if (!enemies[k].active) continue;
@@ -1386,6 +1393,34 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
             heal_tick = 0;
         }
     }
+    // Archipelago entry toasts (GTA zone popups): atoll name inside one,
+    // region name on region change. Polite: never stomps a live toast.
+    {
+        int pcx = (int)(p->px >> 12);
+        int pcy = (int)(p->py >> 12);
+        int ai = world_atoll_at(pcx, pcy);
+        if (ai >= 0) {
+            if (ai != last_atoll && toast_timer == 0) {
+                const char *nm = world_atoll_name(ai);
+                int tn = 0;
+                while (*nm && tn < 23) toast_buf[tn++] = *nm++;
+                toast_buf[tn] = 0;
+                toast_timer = 90;
+            }
+            last_atoll = ai;
+        } else {
+            last_atoll = -1;
+            int rg = world_region_id(pcx, pcy);
+            if (rg != last_region && toast_timer == 0) {
+                const char *nm = world_region_name(rg);
+                int tn = 0;
+                while (*nm && tn < 23) toast_buf[tn++] = *nm++;
+                toast_buf[tn] = 0;
+                toast_timer = 90;
+            }
+            last_region = rg;
+        }
+    }
     if (toast_timer > 0) toast_timer--;
     if (active_pickups < MAX_PICKUPS) {
         for (int i = 0; i < MAX_PICKUPS; i++) {
@@ -1592,12 +1627,17 @@ static void board_make_offer(int giver) {
     board_needed = DESTROY_NEED;
     board_reward = RW_DESTROY;
     if (want == MST_RECON) {
-        for (int i = 0; i < n; i++) {
-            if (i == giver) continue;
-            const Location *Lc = locations_get(i);
-            if (Lc->flags & LOC_FLAG_DISCOVERED) continue;
-            board_target = i;
-            break;
+        // Prefer the giver's own region (local work), then anywhere.
+        int gr = locations_get(giver)->region;
+        for (int pass = 0; pass < 2 && board_target < 0; pass++) {
+            for (int i = 0; i < n; i++) {
+                if (i == giver) continue;
+                const Location *Lc = locations_get(i);
+                if (pass == 0 && Lc->region != gr) continue;
+                if (Lc->flags & LOC_FLAG_DISCOVERED) continue;
+                board_target = i;
+                break;
+            }
         }
         if (board_target < 0) {
             board_offer = MST_DESTROY;
@@ -1606,12 +1646,16 @@ static void board_make_offer(int giver) {
         board_needed = 1;
         board_reward = RW_RECON;
     } else if (want == MST_RECOVER) {
-        for (int i = 0; i < n; i++) {
-            const Location *Lc = locations_get(i);
-            if (Lc->flags & LOC_FLAG_LOOTED) continue;
-            if (Lc->type != LOC_CACHE && Lc->type != LOC_WRECK) continue;
-            board_target = i;
-            break;
+        int gr = locations_get(giver)->region;
+        for (int pass = 0; pass < 2 && board_target < 0; pass++) {
+            for (int i = 0; i < n; i++) {
+                const Location *Lc = locations_get(i);
+                if (pass == 0 && Lc->region != gr) continue;
+                if (Lc->flags & LOC_FLAG_LOOTED) continue;
+                if (Lc->type != LOC_CACHE && Lc->type != LOC_WRECK) continue;
+                board_target = i;
+                break;
+            }
         }
         if (board_target < 0) {
             board_offer = MST_DESTROY;

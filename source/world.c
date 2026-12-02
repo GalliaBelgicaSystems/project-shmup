@@ -1,5 +1,30 @@
 #include "world.h"
 
+// Hand-authored archipelago: 12 guaranteed islands (center cell, radius,
+// inner radius) far from the starter island at world centre (3072,3072).
+// Shared by the Kenney-path terrain hook below and the identity API at EOF.
+typedef struct { int cx, cy, r, ri; } AtollDef;
+static const AtollDef ATOLLS[ATOLL_COUNT] = {
+    {  700,  800, 44, 20 }, { 1400, 2400, 52, 24 },
+    { 2500,  700, 38, 16 }, { 3600, 1500, 56, 26 },
+    { 1200, 4200, 48, 22 }, { 2800, 4800, 40, 18 },
+    { 4200, 3300, 60, 28 }, { 5100, 1800, 44, 20 },
+    { 1800, 5200, 52, 24 }, { 4700, 5200, 40, 18 },
+    { 5400, 4200, 48, 22 }, {  900, 1800, 36, 16 },
+};
+
+static const char *const ATOLL_NAMES[ATOLL_COUNT] = {
+    "GULL REST", "SALT CROWN", "EMBER KEYS", "PALE SOUND",
+    "IRON SHOALS", "MIST RANKS", "HOLLOW BAY", "FAR LIGHT",
+    "CORAL GATE", "WHITE WAKE", "BLACK REEF", "DUNE MARK",
+};
+
+static const char *const REGION_NAMES[REGION_COUNT] = {
+    "WEST GYRE", "NORTH SWELL", "EAST GYRE",
+    "GREEN VEIL", "FREE HARBOR", "RED REACH",
+    "SOUTH SWELL", "AZURE CHAIN", "STILL EYE",
+};
+
 #ifdef HAVE_WORLD_DATA
 
 void world_init(u32 seed) {
@@ -76,15 +101,28 @@ static inline u8 world_material(int x, int y) {
     // 3-cell deep ocean border: the finite edge reads as open sea.
     if (x < 3 || y < 3 || x >= WORLD_CELLS - 3 || y >= WORLD_CELLS - 3) {
         return MAT_WATER;
-    }
-    // Guaranteed forested spawn island at world centre (r = 10 cells).
-    {
-        int dx = x - WORLD_CELLS / 2;
-        int dy = y - WORLD_CELLS / 2;
-        if (dx * dx + dy * dy < 100) {
-            return ((dx * dx + dy * dy) < 16) ? MAT_FOREST : MAT_GRASS;
+    }        // Guaranteed forested spawn island at world centre (r = 10 cells).
+        {
+            int dx = x - WORLD_CELLS / 2;
+            int dy = y - WORLD_CELLS / 2;
+            if (dx * dx + dy * dy < 100) {
+                return ((dx * dx + dy * dy) < 16) ? MAT_FOREST : MAT_GRASS;
+            }
         }
-    }
+        // Authored atolls: forested/grass inner island with a sand ring.
+        // (Ocean border above already forced water; atolls never touch it.)
+        for (int ai = 0; ai < ATOLL_COUNT; ai++) {
+            int ar = ATOLLS[ai].r;
+            int dx = x - ATOLLS[ai].cx;
+            if (dx > ar || dx < -ar) continue;
+            int dy = y - ATOLLS[ai].cy;
+            if (dy > ar || dy < -ar) continue;
+            int q = dx * dx + dy * dy;
+            if (q >= ar * ar) continue;
+            int ri = ATOLLS[ai].ri;
+            if (q < ri * ri) return vnoise(x, y) > 128 ? MAT_FOREST : MAT_GRASS;
+            return MAT_SAND;
+        }
     int n = vnoise(x, y);
     if (n < 160) return MAT_WATER;   // ~62% ocean
     if (n < 170) return MAT_SAND;    // thin beaches
@@ -291,4 +329,38 @@ int world_territory_owner(int cx, int cy) {
     h = (h ^ (h >> 13)) * 1274126177u;
     h ^= h >> 16;
     return (int)((h >> 8) & 3u);
+}
+
+int world_region_id(int cx, int cy) {
+    if (cx < 0 || cy < 0 || cx >= WORLD_CELLS || cy >= WORLD_CELLS) return 4;
+    return (cx >> 11) + 3 * (cy >> 11);
+}
+
+const char *world_region_name(int id) {
+    if (id < 0 || id >= REGION_COUNT) return "OPEN SEA";
+    return REGION_NAMES[id];
+}
+
+int world_region_threat(int cx, int cy) {
+    int o = world_territory_owner(cx, cy);
+    if (o == FACTION_RED) return 2;
+    if (o == FACTION_NEUTRAL) return 0;
+    return 1;
+}
+
+int world_atoll_at(int cx, int cy) {
+    for (int ai = 0; ai < ATOLL_COUNT; ai++) {
+        int ar = ATOLLS[ai].r;
+        int dx = cx - ATOLLS[ai].cx;
+        if (dx > ar || dx < -ar) continue;
+        int dy = cy - ATOLLS[ai].cy;
+        if (dy > ar || dy < -ar) continue;
+        if (dx * dx + dy * dy < ar * ar) return ai;
+    }
+    return -1;
+}
+
+const char *world_atoll_name(int i) {
+    if (i < 0 || i >= ATOLL_COUNT) return "OPEN SEA";
+    return ATOLL_NAMES[i];
 }

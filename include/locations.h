@@ -30,8 +30,8 @@ typedef struct {
     u16 cx, cy;     // logical cell (0..WORLD_CELLS-1), centre of the site
     u8  type;       // LocationType
     u8  flags;      // LOC_FLAG_* (run-scoped; wiped on death for now)
-    u8  faction;    // owner id (0 = neutral; future factions/wanted use)
-    u8  pad;
+    u8  faction;    // territory owner (FACTION_* in world.h)
+    u8  region;     // archipelago region (0..8, world.h): local contracts
 } Location;
 
 void locations_init(u32 seed);   // deterministic placement for a run

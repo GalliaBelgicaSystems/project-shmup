@@ -11,7 +11,9 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 
 ## Controls
 
-- Dpad: strafe-move the plane (8-way, helicopter/tank style, centred on screen)
+- Dpad: thrust the helicopter (8-way, velocity + drag + drift, centred on screen)
+- Fly over sites to DISCOVER them (toast + yellow marker on the pause map);
+  hovering near a GARAGE slowly repairs you
 - L / R: rotate left / right (aims the plane and bullet direction)
 - A + Up / Down: climb / dive (camera zooms out / in with altitude)
 - B: fire (hold for autofire)

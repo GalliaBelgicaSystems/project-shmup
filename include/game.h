@@ -14,6 +14,7 @@ static inline int alt_zoom(int alt) { return 256 + alt; }  // 8.8 fixed, 256 = 1
 typedef struct {
     s32 px;           // world X in 8.8 fixed-point [0, WORLD_W_SUB)
     s32 py;           // world Y in 8.8 fixed-point [0, WORLD_W_SUB)
+    s32 vx, vy;       // velocity, 8.8 subpixels/frame (hybrid heli flight)
     s32 yaw;          // jet heading (65536 = full turn, clockwise)
     s32 cam_yaw;      // camera heading (locked to 0 = north-up for tank/heli controls)
     s32 yaw_rate_fp;  // smoothed turn rate in 8-bit sub-precision (rate << 8)

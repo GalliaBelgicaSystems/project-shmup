@@ -18,13 +18,16 @@
 //   84..127: banner text (8x8 letters/digits, prio 0); during MISSION DONE
 //            sprites 71..83 are reused as text overflow (weapon/pickups hidden)
 //   pause map: 9x5 tiles in 72..116, blinking you-dot in 71 (lowest slot =
-//            on top), PAUSED in 117..122, START hint in 123..127
+//            on top), discovered-site markers in 21..29 (score/health hidden
+//            in pause, restored on resume), PAUSED in 117..122,
+//            START hint in 123..127; play toast reuses 84..127
 //
 // OBJ tiles 16..50 and palette slots 5..11, 15 belong to this module;
 // jet art keeps tiles 0..15 and palette slots 0..4.
 // Text font adds tiles 51..79 (A-Z, ':', '!', '.').
 #include "game.h"
 #include "math_fp.h"
+#include "locations.h"
 
 #if __has_include("jet_sprite.h")
 #include "jet_sprite.h"
@@ -89,6 +92,8 @@
 #define MAP_TILES_H        5
 #define MAP_TILE_BASE      80
 #define MAP_DOT_TILE       140
+#define MAP_LOC_TILE       141   // yellow location marker (pause map)
+#define MARK_SLOT          21    // pause markers reuse score/health sprites
 #define MAP_SPR            72
 #define MAP_DOT_SPR        71
 #define MAP_TEXT_SPR       117
@@ -171,6 +176,12 @@ static int pickups_taken;    // heal crates collected this level
 static int fin_prec;         // frozen PRECISION % shown on FINISHED screen
 static int fin_secs;         // frozen TIME seconds shown on FINISHED screen
 static int fin_pickups;      // frozen PICKUPS count shown on FINISHED screen
+static char toast_buf[24];   // discovery toast text ("DISCOVERED GARAGE")
+static int toast_timer;      // frames left to show it (0 = hidden)
+static int heal_tick;        // garage repair throttle counter
+static u8 mark_x[9];         // pause-map location markers (screen px)
+static u8 mark_y[9];
+static int mark_n;
 
 static u32 score;
 static int health;
@@ -375,6 +386,12 @@ static void build_tiles(void) {
             tile_plot(MAP_DOT_TILE, x, y, 6);
         }
     }
+    // Yellow location-marker tile (discovered sites on the pause map).
+    for (int y = 1; y < 7; y++) {
+        for (int x = 1; x < 7; x++) {
+            tile_plot(MAP_LOC_TILE, x, y, 5);
+        }
+    }
     blob16(SHADOW_L_TILE, 200, 5);
     blob16(SHADOW_M_TILE, 100, 5);
     for (int y = 0; y < 8; y++) {
@@ -521,6 +538,11 @@ static void clear_field(void) {
     health_dirty = 1;
     weapon = WEAPON_STRAIGHT;
     prev_keys = 0;
+    locations_init(world_seed);
+    toast_timer = 0;
+    toast_buf[0] = 0;
+    heal_tick = 0;
+    mark_n = 0;
     reset_level_stats();
     start_intro();
 }
@@ -864,6 +886,8 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         if (((keys & KEY_START) && !(prev_keys & KEY_START)) ||
             ((keys & KEY_B) && !(prev_keys & KEY_B))) {
             state = ST_PLAY;
+            score_dirty = 1;  // pause borrowed score/health sprites: redraw
+            health_dirty = 1;
         }
         prev_keys = keys;
         return 0;
@@ -920,6 +944,46 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         }
     }
     level_time++;
+    // Location discovery (96px) + garage repair (64px): 64 cheap iterations.
+    {
+        int n = locations_count();
+        int near_garage = 0;
+        for (int i = 0; i < n; i++) {
+            const Location *Lc = locations_get(i);
+            s32 dx = p->px - (((s32)Lc->cx << 12) + (8 << 8));
+            s32 dy = p->py - (((s32)Lc->cy << 12) + (8 << 8));
+            u32 ax = (u32)(dx < 0 ? -dx : dx);
+            u32 ay = (u32)(dy < 0 ? -dy : dy);
+            if (ax > (96u << 8) || ay > (96u << 8)) continue;
+            if (ax * ax + ay * ay >= (96u << 8) * (96u << 8)) continue;
+            if (!(Lc->flags & LOC_FLAG_DISCOVERED)) {
+                locations_set_discovered(i);
+                static const char DPRE[] = { 'D','I','S','C','O','V','E','R','E','D',' ' };
+                int tn = 0;
+                for (int k = 0; k < 11 && tn < 23; k++) toast_buf[tn++] = DPRE[k];
+                const char *nm = location_type_name(Lc->type);
+                while (*nm && tn < 23) toast_buf[tn++] = *nm++;
+                toast_buf[tn] = 0;
+                toast_timer = 150;
+            }
+            if (Lc->type == LOC_GARAGE &&
+                ax * ax + ay * ay < (64u << 8) * (64u << 8)) {
+                near_garage = 1;
+            }
+        }
+        if (near_garage) {
+            if (++heal_tick >= 20) {
+                heal_tick = 0;
+                if (health < 100) {
+                    health++;
+                    health_dirty = 1;
+                }
+            }
+        } else {
+            heal_tick = 0;
+        }
+    }
+    if (toast_timer > 0) toast_timer--;
     if (kills_this_level >= LEVEL_ENEMIES && active_enemies == 0) {
         finish_level();
     }
@@ -1131,6 +1195,29 @@ void game_build_map_tiles(s32 px, s32 py) {
     map_view_oy = oy;
     map_dot_x = div_step(pcx - ox, step);
     map_dot_y = div_step(pcy - oy, step);
+    // Discovered-location markers for the pause map (cap 9, fit score/HUD
+    // sprites 21..29 which are hidden while paused and restored on resume).
+    mark_n = 0;
+    {
+        int n = locations_count();
+        for (int i = 0; i < n && mark_n < 9; i++) {
+            const Location *Lc = locations_get(i);
+            if (!(Lc->flags & LOC_FLAG_DISCOVERED)) continue;
+            int lx = (int)Lc->cx;
+            int ly = (int)Lc->cy;
+            if (lx < ox || ly < oy) continue;
+            int rx = lx - ox;
+            int ry = ly - oy;
+            if (rx >= w * step || ry >= h * step) continue;
+            int mx = div_step(rx, step);
+            int my = div_step(ry, step);
+            if (mx >= w) mx = w - 1;
+            if (my >= h) my = h - 1;
+            mark_x[mark_n] = (u8)mx;
+            mark_y[mark_n] = (u8)my;
+            mark_n++;
+        }
+    }
     if (map_dot_x < 0) map_dot_x = 0; else if (map_dot_x >= w) map_dot_x = w - 1;
     if (map_dot_y < 0) map_dot_y = 0; else if (map_dot_y >= h) map_dot_y = h - 1;
     int hx = step >> 1;
@@ -1341,10 +1428,17 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         int next = draw_text_raw(TEXT_SPR, 128, 120, 70, s);
         hide_sprites(next, 128);
     } else if (paused) {
-        // Pause equipment/map screen: PAUSED header, 96x40 minimap,
-        // red you-dot, blinking resume hint, L/R zoom (built on change).
-        // Slots 46..105 map (altitude bar borrowed), 106 dot,
-        // 107..112 header, 113..117 hint.
+        // Pause equipment/map screen: PAUSED header, 72x40 minimap,
+        // red you-dot, yellow discovered-site markers, blinking hint.
+        // Slots 72..116 map, 71 dot (lowest = on top), 21..29 markers
+        // (score/health hidden, restored on resume), 117..122 header,
+        // 123..127 START hint.
+        hide_sprites(SCORE_SPR, SCORE_SPR + 5);
+        hide_sprites(HEALTH_SPR, HEALTH_SPR + 4);
+        for (int i = 0; i < mark_n; i++) {
+            oam_set(MARK_SLOT + i, MAP_X0 + mark_x[i] - 4, MAP_Y0 + mark_y[i] - 4,
+                    MAP_LOC_TILE, ATTR1_SIZE_8, 0, 0);
+        }
         int s = draw_text_raw(MAP_TEXT_SPR, MAP_HINT_SPR, 120, 38, "PAUSED");
         hide_sprites(s, MAP_HINT_SPR);
         for (int i = 0; i < MAP_TILES_W * MAP_TILES_H; i++) {
@@ -1415,7 +1509,13 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         }
         hide_sprites(s, 128);
     } else {
-        hide_sprites(TEXT_SPR, 128);
+        // Free play: discovery toast (banner pool is idle here).
+        if (toast_timer > 0) {
+            int s = draw_text_raw(TEXT_SPR, 128, 120, 28, toast_buf);
+            hide_sprites(s, 128);
+        } else {
+            hide_sprites(TEXT_SPR, 128);
+        }
     }
 }
 

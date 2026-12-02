@@ -13,9 +13,12 @@
 #define HAVE_JET_ART 1
 #endif
 
-// Flight tuning (per-frame fixed point at 60 fps)
-#define SPEED           (393 / WORLD_SCALE)
-#define FULL_SPEED      (SPEED + (SPEED * 4 / 5))
+// Hybrid helicopter flight (per-frame, 8.8 fixed point, zero division):
+// dpad accelerates, velocity drags toward zero, per-axis speed cap.
+// ACCEL/DRAG give terminal ~720 subpx/frame ~= old full speed.
+#define ACCEL           90           // subpixels/frame^2 in the pushed direction
+#define DRAG_FP8        32           // velocity *= (256-DRAG)/256 per frame
+#define MAX_VEL         720          // per-axis speed cap (subpixels/frame)
 #define MAX_RATE        720          // snappy turn rate (~240 deg/s)
 #define YAW_SMOOTH_FP8  72           // ~28%/frame smoothing on shoulder rotation
 
@@ -94,6 +97,8 @@ static void player_reset(PlayerState *p) {
 #else
     p->px = (WORLD_W_PX / 2) << 8;
     p->py = (WORLD_W_PX / 2) << 8;
+    p->vx = 0;
+    p->vy = 0;
 #endif
     p->yaw = 0;
     p->cam_yaw = 0;
@@ -129,17 +134,31 @@ static void player_update(PlayerState *p, u16 keys) {
         p->yaw += 65536;
     }
 
-    // Dpad strafes in screen/world space (camera is north-up, so they match).
-    // When A is held, UP/DOWN climb/dive instead of moving.
+    // Hybrid heli flight: dpad accelerates in screen/world space (camera is
+    // north-up, so they match); velocity drags toward hover. A held repurposes
+    // UP/DOWN for climb/dive instead of thrust.
     int mx = ((keys & KEY_RIGHT) ? 1 : 0) - ((keys & KEY_LEFT) ? 1 : 0);
     int my = ((keys & KEY_DOWN) ? 1 : 0) - ((keys & KEY_UP) ? 1 : 0);
     if (alt_held) my = 0;
     if (mx != 0 || my != 0) {
-        s32 step = FULL_SPEED;
-        if (mx != 0 && my != 0) step = (step * 181) >> 8; // 1/sqrt(2) for diagonals
-        p->px = clamp_world(p->px + mx * step);
-        p->py = clamp_world(p->py + my * step);
+        s32 ax = (s32)(mx * ACCEL);
+        s32 ay = (s32)(my * ACCEL);
+        if (mx != 0 && my != 0) {
+            ax = (ax * 181) >> 8; // 1/sqrt(2) keeps diagonals at full thrust
+            ay = (ay * 181) >> 8;
+        }
+        p->vx += ax;
+        p->vy += ay;
     }
+    // Drag toward hover + per-axis speed cap (both shifts, zero division).
+    p->vx -= (p->vx * DRAG_FP8) >> 8;
+    p->vy -= (p->vy * DRAG_FP8) >> 8;
+    if (p->vx > MAX_VEL) p->vx = MAX_VEL;
+    else if (p->vx < -MAX_VEL) p->vx = -MAX_VEL;
+    if (p->vy > MAX_VEL) p->vy = MAX_VEL;
+    else if (p->vy < -MAX_VEL) p->vy = -MAX_VEL;
+    p->px = clamp_world(p->px + p->vx);
+    p->py = clamp_world(p->py + p->vy);
 
     // Camera stays north-up so L/R rotation is visible on the sprite.
     p->cam_yaw = 0;
@@ -206,6 +225,11 @@ int main(void) {
         u16 keys = gba_read_keys();
         if (game_is_playing()) {
             player_update(&player, keys);
+        } else {
+            // Frozen sim (intro/finished/pause/over): bleed off velocity so
+            // missions and resumes always start from a clean hover.
+            player.vx = 0;
+            player.vy = 0;
         }
         if (game_update(&player, keys)) {
             player_reset(&player);

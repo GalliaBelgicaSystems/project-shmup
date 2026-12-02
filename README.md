@@ -5,7 +5,8 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 - Mode 2 affine background (hardware-rotated/scrolled terrain)
 - Affine sprite jet (hardware-rotated)
 - 8.8 fixed-point math, 16-bit angles (65536 = one turn)
-- Procedural value-noise terrain (128x128 tiles, finite with ocean border)
+- Procedural prefab terrain: finite 4096x4096 px world (256x256 cells),
+  streamed through a sliding 64x64-cell VRAM window with ocean border
 
 ## Controls
 

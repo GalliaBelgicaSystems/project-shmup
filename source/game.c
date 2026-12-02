@@ -1,5 +1,5 @@
 // Shooter layer on the flight demo: bullets (straight/spread via SELECT), orbiting enemies, altitude-gated hits, HUD.
-// Positions are 8.8 fixed-point in the wrapping 1024x1024 world.
+// Positions are 8.8 fixed-point in the finite 4096x4096 world (edges clamp, no wrap).
 //
 // OAM layout (all built in shadow oam_buf during HDraw, DMA3-copied in VBlank):
 //   0      : player jet (16x16 affine double-size, affine group 0, prio 1)
@@ -378,7 +378,7 @@ static void build_tiles(void) {
     build_pickup_tiles();
 }
 
-static void spawn_pickups(void);
+static void spawn_pickups_at(s32 px, s32 py);
 void game_build_map_tiles(void);
 
 static void tint_level_palette(int lvl) {
@@ -463,15 +463,20 @@ static void advance_mission(void) {
     start_intro();
 }
 
-static void spawn_pickups(void) {
-    // 5 random world positions, full 18-bit wrap range, no respawn.
+static void spawn_pickups_at(s32 px, s32 py) {
+    // 5 positions near the player (huge world: world-random would strand them).
+    // ±511px random offset, clamped with a 32px world margin, no division.
     for (int i = 0; i < MAX_PICKUPS; i++) {
-        s32 hi = (s32)(next_rand() & 0x3FFFu);
-        s32 lo = (s32)(next_rand() & 0x3FFFu);
-        pickup_x[i] = ((hi << 4) | (lo & 15)) & ((WORLD_PX << 8) - 1);
-        hi = (s32)(next_rand() & 0x3FFFu);
-        lo = (s32)(next_rand() & 0x3FFFu);
-        pickup_y[i] = ((hi << 4) | (lo & 15)) & ((WORLD_PX << 8) - 1);
+        int ox = (int)(next_rand() & 1023u) - 512;
+        int oy = (int)(next_rand() & 1023u) - 512;
+        s32 x = clamp_world(px + (s32)(ox << 8));
+        s32 y = clamp_world(py + (s32)(oy << 8));
+        if (x < (32 << 8)) x = (32 << 8);
+        else if (x >= ((WORLD_W_PX - 32) << 8)) x = ((WORLD_W_PX - 32) << 8) - 1;
+        if (y < (32 << 8)) y = (32 << 8);
+        else if (y >= ((WORLD_W_PX - 32) << 8)) y = ((WORLD_W_PX - 32) << 8) - 1;
+        pickup_x[i] = x;
+        pickup_y[i] = y;
         pickup_active[i] = 1;
         pickup_timer[i] = 0;
     }
@@ -486,7 +491,7 @@ static void clear_field(void) {
     for (int i = 0; i < MAX_BULLETS; i++)  bullets[i].life = 0;
     for (int i = 0; i < MAX_ENEMIES; i++)  enemies[i].active = 0;
     for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
-    spawn_pickups();
+    spawn_pickups_at((s32)((WORLD_W_PX / 2) << 8), (s32)((WORLD_W_PX / 2) << 8));
     active_bullets = 0;
     active_ebullets = 0;
     active_enemies = 0;
@@ -894,12 +899,17 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         for (int i = 0; i < MAX_PICKUPS; i++) {
             if (pickup_active[i]) continue;
             if (--pickup_timer[i] != 0) continue;
-            s32 hi = (s32)(next_rand() & 0x3FFFu);
-            s32 lo = (s32)(next_rand() & 0x3FFFu);
-            pickup_x[i] = ((hi << 4) | (lo & 15)) & ((WORLD_PX << 8) - 1);
-            hi = (s32)(next_rand() & 0x3FFFu);
-            lo = (s32)(next_rand() & 0x3FFFu);
-            pickup_y[i] = ((hi << 4) | (lo & 15)) & ((WORLD_PX << 8) - 1);
+            // Respawn near the player: ±511px, clamped with 32px margin.
+            int ox = (int)(next_rand() & 1023u) - 512;
+            int oy = (int)(next_rand() & 1023u) - 512;
+            s32 x = clamp_world(p->px + (s32)(ox << 8));
+            s32 y = clamp_world(p->py + (s32)(oy << 8));
+            if (x < (32 << 8)) x = (32 << 8);
+            else if (x >= ((WORLD_W_PX - 32) << 8)) x = ((WORLD_W_PX - 32) << 8) - 1;
+            if (y < (32 << 8)) y = (32 << 8);
+            else if (y >= ((WORLD_W_PX - 32) << 8)) y = ((WORLD_W_PX - 32) << 8) - 1;
+            pickup_x[i] = x;
+            pickup_y[i] = y;
             pickup_active[i] = 1;
             active_pickups++;
         }
@@ -1046,18 +1056,18 @@ static inline int utoa_divfree(char *buf, unsigned v) {
 }
 
 // Build the pause minimap tiles from the material grid (called on pause entry).
-// 64x64 logical cells -> 64x32 px (each pixel row covers 2 cell rows).
-// Water = blue (10), land = white (15). Runs once per pause, ~2k plots.
+// 256x256 logical cells -> 64x32 px (each pixel covers 4x8 cells, sparsely
+// sampled). Water = blue (10), land = white (15). Runs once per pause.
 void game_build_map_tiles(void) {
     for (int ty = 0; ty < MAP_TILES_H; ty++) {
         for (int tx = 0; tx < MAP_TILES_W; tx++) {
             int tile = MAP_TILE_BASE + ty * MAP_TILES_W + tx;
             for (int py = 0; py < 8; py++) {
-                int cell_y0 = (ty * 8 + py) * 2;
+                int cell_y0 = (ty * 8 + py) * 8;
                 for (int px = 0; px < 8; px++) {
-                    int cell_x = tx * 8 + px;
+                    int cell_x = (tx * 8 + px) * 4;
                     int land = world_cell_is_land(cell_x, cell_y0) ||
-                               world_cell_is_land(cell_x, cell_y0 + 1);
+                               world_cell_is_land(cell_x + 2, cell_y0 + 4);
                     tile_plot(tile, px, py, land ? 15 : 10);
                 }
             }
@@ -1266,8 +1276,8 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
             oam_set(MAP_SPR + i, MAP_X0 + tx * 8, MAP_Y0 + ty * 8,
                     MAP_TILE_BASE + i, ATTR1_SIZE_8, 0, 0);
         }
-        int wx = (p->px >> 8) >> 4;   // 0..63 world px -> map px
-        int wy = (p->py >> 8) >> 5;   // 0..31 world px -> map px
+        int wx = (p->px >> 8) >> 6;   // 0..63: 4096 world px -> map px
+        int wy = (p->py >> 8) >> 7;   // 0..31: 4096 world px -> map px
         if (wx < 0) wx = 0; else if (wx > 63) wx = 63;
         if (wy < 0) wy = 0; else if (wy > 31) wy = 31;
         oam_set(MAP_DOT_SPR, MAP_X0 + wx - 4, MAP_Y0 + wy - 4,

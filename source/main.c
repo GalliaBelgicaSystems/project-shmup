@@ -92,8 +92,8 @@ static void player_reset(PlayerState *p) {
     p->px = WORLD_SPAWN_X << 8;
     p->py = WORLD_SPAWN_Y << 8;
 #else
-    p->px = (WORLD_PX / 2) << 8;
-    p->py = (WORLD_PX / 2) << 8;
+    p->px = (WORLD_W_PX / 2) << 8;
+    p->py = (WORLD_W_PX / 2) << 8;
 #endif
     p->yaw = 0;
     p->cam_yaw = 0;
@@ -146,6 +146,7 @@ static void player_update(PlayerState *p, u16 keys) {
 }
 
 // Compute BG2 affine parameters during HDraw (anchored so player world pos lands on (JX, JY)).
+// The VRAM map holds a sliding 64x64-cell window, so offsets are relative to its origin.
 static inline void bg_prepare(BgAffine *bg, const PlayerState *p) {
     s32 c = icos(p->cam_yaw);
     s32 s = isin(p->cam_yaw);
@@ -158,8 +159,10 @@ static inline void bg_prepare(BgAffine *bg, const PlayerState *p) {
     bg->pb = (s16)pb;
     bg->pc = (s16)pc;
     bg->pd = (s16)pd;
-    bg->x  = p->px - (pa * JX + pb * JY);
-    bg->y  = p->py - (pc * JX + pd * JY);
+    s32 ox, oy;
+    world_window_origin(&ox, &oy);
+    bg->x  = (p->px - ox) - (pa * JX + pb * JY);
+    bg->y  = (p->py - oy) - (pc * JX + pd * JY);
 }
 
 // Commit precomputed BG2 affine registers during VBlank (6 register writes).
@@ -181,13 +184,16 @@ int main(void) {
     game_init();
     gba_irq_init();
 
-    REG_BG2CNT = BG2_AFFINE_1024;
+    // Finite world: disable map overflow-wrap (bit 13) so past-the-edge
+    // shows the backdrop colour instead of wrapped far-side terrain.
+    REG_BG2CNT = (u16)(BG2_AFFINE_1024 & ~(1 << 13));
 
     PlayerState player;
     BgAffine bg;
     player_reset(&player);
 
     // Populate frame 0 cleanly before enabling the LCD.
+    world_update_window(player.px, player.py);
     bg_prepare(&bg, &player);
     game_prepare_draw(&player);
     gba_vblank_wait();
@@ -205,7 +211,9 @@ int main(void) {
             player_reset(&player);
         }
 
-        // Build all render state during HDraw (zero work left for VBlank).
+        // Stream the terrain window after the player, then build render state.
+        // (No-op most frames thanks to hysteresis inside world_update_window.)
+        world_update_window(player.px, player.py);
         bg_prepare(&bg, &player);
         game_prepare_draw(&player);
 

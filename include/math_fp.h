@@ -23,10 +23,10 @@ static inline s32 wrap_world(s32 v) {
 }
 
 // Finite huge world: positions clamp at edges instead of wrapping.
-#define WORLD_PX_SUB ((WORLD_PX << 8))
+#define WORLD_PX_SUB (WORLD_W_SUB)
 static inline s32 clamp_world(s32 v) {
     if (v < 0) return 0;
-    if (v >= WORLD_PX_SUB) return WORLD_PX_SUB - 1;
+    if (v >= WORLD_W_SUB) return WORLD_W_SUB - 1;
     return v;
 }
 

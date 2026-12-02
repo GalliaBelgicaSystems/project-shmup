@@ -21,12 +21,8 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 - START: pause / resume (pause shows a bigger 96x40 world map + red you-dot).
   L / R in pause: zoom map out / in (4 levels, local to whole world).
   START on game over = restart the run.
-- A: continue after MISSION DONE stats
-
-One finite world (edges clamp, no wrap) with missions back to back: each
-mission opens with a MISSION banner + 3, 2, 1, GO! countdown (player frozen).
-Clearing all 15 drones shows MISSION DONE with PRECISION (hits/shots),
-TIME (mm:ss) and PICKUPS taken — press A for the next mission on the same map.
+- Free sandbox: no missions, no kill gates — drones keep coming, explore
+  freely, discover sites, repair at garages, die = full run restart.
 
 The jet is centred on screen. Dpad strafes it around like a helicopter/tank,
 // L/R rotate the airframe (and bullet direction), A+Up/Down changes altitude,

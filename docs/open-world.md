@@ -20,12 +20,11 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
 - L/R rotates airframe (yaw, smoothed), A+Up/Down climbs/dives (camera zooms
   with altitude), frozen states bleed velocity to a clean hover.
 
-### Combat + missions (shooter core, unchanged)
+### Combat (shooter core, unchanged)
 - B fires (hold), SELECT toggles straight/spread, up to 3 orbiting drones
   that match altitude; bolts only connect near your height.
-- MISSION X intro (banner + 3-2-1-GO, player frozen), 15 kills clears it,
-  MISSION X DONE stats (PRECISION / TIME / PICKUPS), A starts the next
-  mission on the same map. Score, 100 HP (-10/hit), heal crates (+25).
+- Free sandbox: no mission flow, no kill gates — drones spawn endlessly,
+  score accumulates, 100 HP (-10/hit), heal crates (+25). Death = restart.
 
 ### Pause map (START)
 - 72x40 minimap, white land / blue water, blinking red you-dot, L/R zooms
@@ -48,10 +47,10 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   section 7 has the panel layout).
 
 ### Missions — only one verb
-- No mission boards, no radio calls, no world-event triggers. The single
-  mission type is "destroy 15 drones". Missing: search/rescue, recovery,
-  convoy interception, base assault, recon, escort, sabotage, bounty —
-  plus objectives UI, rewards, multi-objective chains.
+- No mission boards, no radio calls, no world-event triggers, no
+  objectives UI or rewards at all (the 15-kill gate is gone by design).
+  Missing: search/rescue, recovery, convoy interception, base assault,
+  recon, escort, sabotage, bounty — plus multi-objective chains.
 
 ### Loot + inventory — designed, not built
 - No drops from drones, no lootable wrecks/caches, no cargo, no rarity,
@@ -69,7 +68,7 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
 ### Economy + progression — not started
 - No money, fuel, ammo, repair kits, materials, scrap; no helicopter models
   (scout/attack/transport); no base upgrades; drone difficulty does not yet
-  scale per mission/region.
+  scale per region.
 
 ### Presentation gaps
 - No audio driver (all feedback is visual). Minimap max zoom sparsely

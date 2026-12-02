@@ -15,12 +15,11 @@
 //   71..73 : weapon indicator (8x8 bullet icons, palbank 0, prio 0): 1 icon = straight, 3 = spread
 //   74..78 : heal pickups (blue P crate, 16x16, palbank 0, prio 1)
 //   79..83 : pickup arrows (16x16 affine groups 1..5, palbank 0, prio 0)
-//   84..127: banner text (8x8 letters/digits, prio 0); during MISSION DONE
-//            sprites 71..83 are reused as text overflow (weapon/pickups hidden)
+//   84..127: banner text (8x8 letters/digits, prio 0); play toast reuses it
 //   pause map: 9x5 tiles in 72..116, blinking you-dot in 71 (lowest slot =
 //            on top), discovered-site markers in 21..29 (score/health hidden
 //            in pause, restored on resume), PAUSED in 117..122,
-//            START hint in 123..127; play toast reuses 84..127
+//            START hint in 123..127
 //
 // OBJ tiles 16..50 and palette slots 5..11, 15 belong to this module;
 // jet art keeps tiles 0..15 and palette slots 0..4.
@@ -75,12 +74,10 @@
 #define TILE_EXCL          78
 #define TILE_DOT           79
 
-// ── Mission flow (one finite huge world, no level regen): MISSION X banner,
-// 3-2-1 countdown, GO!, play, MISSION COMPLETE stats, A starts next mission.
+// ── Free sandbox flow: no missions, no kill gates. Endless play on one
+// finite huge world; enemies spawn forever (SPAWN_CAP at a time).
 // START pauses to an equipment/map screen (ST_PAUSED) with a red you-dot.
-#define ST_INTRO           0
 #define ST_PLAY            1
-#define ST_FINISHED        2
 #define ST_PAUSED          3
 // Minimap: 9x5 OBJ tiles (72x40 px) + 1 red-dot tile, drawn on pause.
 // All inside slots 71..127 so resume is safe (weapon/pickup/arrow slots
@@ -102,14 +99,9 @@
 #define MAP_Y0             58
 // L/R zoom: cells per map pixel (uniform, all even for shift taps).
 #define MAP_ZOOM_LEVELS    4
-#define INTRO_LEVEL_FRAMES 120  // "LEVEL X" shown
-#define INTRO_COUNT_FRAMES 60   // each of "3", "2", "1"
-#define INTRO_GO_FRAMES    60   // "GO!" shown
-#define INTRO_TOTAL_FRAMES (INTRO_LEVEL_FRAMES + 3 * INTRO_COUNT_FRAMES + INTRO_GO_FRAMES)
 #define HEAL_AMOUNT        25   // health per pickup, capped at 100
 #define PICKUP_RADIUS_SQ   (14 * 14)
 #define PICKUP_RESPAWN_FRAMES (20 * 60) // 20 seconds at 60 fps
-#define LEVEL_ENEMIES      15   // kills to clear a map (max 3 at once via SPAWN_CAP)
 
 #define ATTR0_AFFINE       (1u << 8)
 #define ATTR1_AFFINE(n)    ((u16)(((n) & 31u) << 9))
@@ -164,18 +156,8 @@ static s32 pickup_y[MAX_PICKUPS];
 static u8 pickup_active[MAX_PICKUPS];
 static u16 pickup_timer[MAX_PICKUPS];
 static int active_pickups;
-static int level;
-static int kills_this_level;
 static u32 world_seed;
-static int state;            // ST_INTRO / ST_PLAY / ST_FINISHED
-static int state_timer;      // frames spent in ST_INTRO
-static int level_time;       // PLAY frames this level (for TIME stat)
-static int shots_fired;      // player bullets fired this level (for PRECISION stat)
-static int shots_hit;        // player bullets that killed a drone this level
-static int pickups_taken;    // heal crates collected this level
-static int fin_prec;         // frozen PRECISION % shown on FINISHED screen
-static int fin_secs;         // frozen TIME seconds shown on FINISHED screen
-static int fin_pickups;      // frozen PICKUPS count shown on FINISHED screen
+static int state;            // ST_PLAY / ST_PAUSED
 static char toast_buf[24];   // discovery toast text ("DISCOVERED GARAGE")
 static int toast_timer;      // frames left to show it (0 = hidden)
 static int heal_tick;        // garage repair throttle counter
@@ -434,68 +416,6 @@ static void tint_level_palette(int lvl) {
     }
 }
 
-static void reset_level_stats(void) {
-    level_time = 0;
-    shots_fired = 0;
-    shots_hit = 0;
-    pickups_taken = 0;
-    fin_prec = 0;
-    fin_secs = 0;
-    fin_pickups = 0;
-}
-
-static void start_intro(void) {
-    state = ST_INTRO;
-    state_timer = 0;
-}
-
-// Freeze PRECISION/TIME/PICKUPS for the FINISHED screen (division-free).
-static void finish_level(void) {
-    int prec = 0;
-    if (shots_fired > 0) {
-        int num = shots_hit * 100;
-        while (num >= shots_fired) {
-            num -= shots_fired;
-            prec++;
-        }
-        if (prec > 100) prec = 100;
-    }
-    fin_prec = prec;
-    int t = level_time;
-    int secs = 0;
-    while (t >= 60) {
-        t -= 60;
-        secs++;
-    }
-    fin_secs = secs;
-    fin_pickups = pickups_taken;
-    for (int i = 0; i < MAX_BULLETS; i++) bullets[i].life = 0;
-    for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
-    for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = 0;
-    active_bullets = 0;
-    active_ebullets = 0;
-    active_enemies = 0;
-    state = ST_FINISHED;
-}
-
-static void advance_mission(void) {
-    // One finite huge world: next mission keeps the same map, only the
-    // mission counter / stats reset. No world_init, no palette re-tint.
-    level++;
-    kills_this_level = 0;
-    for (int i = 0; i < MAX_BULLETS; i++) bullets[i].life = 0;
-    for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
-    for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = 0;
-    active_bullets = 0;
-    active_ebullets = 0;
-    active_enemies = 0;
-    invuln = 0;
-    cool = 0;
-    spawn_timer = SPAWN_EVERY;
-    reset_level_stats();
-    start_intro();
-}
-
 static void spawn_pickups_at(s32 px, s32 py) {
     // 5 positions near the player (huge world: world-random would strand them).
     // ±511px random offset, clamped with a 32px world margin, no division.
@@ -517,10 +437,8 @@ static void spawn_pickups_at(s32 px, s32 py) {
 }
 
 static void clear_field(void) {
-    level = 1;
-    kills_this_level = 0;
     world_seed = 7u;
-    tint_level_palette(level);
+    tint_level_palette(1);
     for (int i = 0; i < MAX_BULLETS; i++)  bullets[i].life = 0;
     for (int i = 0; i < MAX_ENEMIES; i++)  enemies[i].active = 0;
     for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
@@ -543,8 +461,7 @@ static void clear_field(void) {
     toast_buf[0] = 0;
     heal_tick = 0;
     mark_n = 0;
-    reset_level_stats();
-    start_intro();
+    state = ST_PLAY;
 }
 
 void game_init(void) {
@@ -638,7 +555,6 @@ static inline void fire_one_bullet(s32 px, s32 py, s32 yaw, int palt) {
         bullets[i].life = BULLET_LIFE;
         bullets[i].alt = (u8)palt;
         active_bullets++;
-        shots_fired++;
         return;
     }
 }
@@ -669,7 +585,6 @@ static inline void spawn_enemy(s32 px, s32 py) {
     if (--spawn_timer > 0) return;
     spawn_timer = SPAWN_EVERY;
     if (active_enemies >= SPAWN_CAP) return;
-    if (kills_this_level + active_enemies >= LEVEL_ENEMIES) return;
 
     for (int i = 0; i < MAX_ENEMIES; i++) {
         if (enemies[i].active) continue;
@@ -801,8 +716,6 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                     active_bullets--;
                     e->active = 0;
                     active_enemies--;
-                    kills_this_level++;
-                    shots_hit++;
                     score += KILL_SCORE;
                     if (score > MAX_SCORE) score = MAX_SCORE;
                     score_dirty = 1;
@@ -848,23 +761,6 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
             frame = 0;
             prev_keys = keys;
             return 1;
-        }
-        prev_keys = keys;
-        return 0;
-    }
-    if (state == ST_INTRO) {
-        // Countdown banner: player frozen, no spawning or firing.
-        if (++state_timer >= INTRO_TOTAL_FRAMES) {
-            state = ST_PLAY;
-            level_time = 0;
-        }
-        prev_keys = keys;
-        return 0;
-    }
-    if (state == ST_FINISHED) {
-        // Stats screen: wait for A to start the next mission (same world).
-        if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
-            advance_mission();
         }
         prev_keys = keys;
         return 0;
@@ -936,14 +832,12 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
                 pickup_active[i] = 0;
                 pickup_timer[i] = PICKUP_RESPAWN_FRAMES;
                 active_pickups--;
-                pickups_taken++;
                 health += HEAL_AMOUNT;
                 if (health > 100) health = 100;
                 health_dirty = 1;
             }
         }
     }
-    level_time++;
     // Location discovery (96px) + garage repair (64px): 64 cheap iterations.
     {
         int n = locations_count();
@@ -984,9 +878,6 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         }
     }
     if (toast_timer > 0) toast_timer--;
-    if (kills_this_level >= LEVEL_ENEMIES && active_enemies == 0) {
-        finish_level();
-    }
     if (active_pickups < MAX_PICKUPS) {
         for (int i = 0; i < MAX_PICKUPS; i++) {
             if (pickup_active[i]) continue;
@@ -1120,33 +1011,6 @@ static inline void hide_sprites(int from, int to) {
     for (int i = from; i < to; i++) oam_buf[i].attr0 = ATTR0_HIDE;
 }
 
-// Division-free unsigned decimal into buf (no libc). Returns length.
-static inline int utoa_divfree(char *buf, unsigned v) {
-    char tmp[10];
-    int n = 0;
-    if (v == 0) {
-        buf[0] = '0';
-        return 1;
-    }
-    static const unsigned POW10[] = {
-        1000000000u, 100000000u, 10000000u, 1000000u,
-        100000u, 10000u, 1000u, 100u, 10u, 1u
-    };
-    int started = 0;
-    for (int i = 0; i < 10; i++) {
-        unsigned p10 = POW10[i];
-        unsigned d = 0;
-        while (v >= p10) {
-            v -= p10;
-            d++;
-        }
-        if (d != 0) started = 1;
-        if (started) tmp[n++] = (char)('0' + d);
-    }
-    for (int i = 0; i < n; i++) buf[i] = tmp[i];
-    return n;
-}
-
 // (Pause-map state is declared near the top; zoom step + view builder follow.)
 
 static inline int map_zoom_step(int z) {
@@ -1238,20 +1102,6 @@ void game_build_map_tiles(s32 px, s32 py) {
     }
 }
 
-// "MISSION <n>" (intro) / "MISSION <n> DONE" (stats) into buf. Returns length.
-static inline int build_level_line(char *buf, int lvl, int finished) {
-    static const char PRE[] = { 'M', 'I', 'S', 'S', 'I', 'O', 'N', ' ' };
-    static const char POST[] = { ' ', 'D', 'O', 'N', 'E' };
-    int n = 0;
-    for (int i = 0; i < 8; i++) buf[n++] = PRE[i];
-    n += utoa_divfree(buf + n, (unsigned)lvl);
-    if (finished) {
-        for (int i = 0; i < 5; i++) buf[n++] = POST[i];
-    }
-    buf[n] = 0;
-    return n;
-}
-
 void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     // Precompute zoomed inverse-rotation basis (4.12 fixed) once for the whole frame.
     s32 cam_c = icos(p->cam_yaw);
@@ -1279,10 +1129,9 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
 
     draw_shadow(PLAYER_SHADOW_SPR, JX, JY, p->alt);
 
-    int finished = (state == ST_FINISHED) && !over;
-    int intro = (state == ST_INTRO) && !over;
     int paused = (state == ST_PAUSED) && !over;
-    int stats_hide = finished || paused;
+    // stats_hide: gameplay sprites hidden while paused (slots reused).
+    int stats_hide = paused;
 
     // Player bullets (hidden on the FINISHED stats / pause map screens).
     if (stats_hide) {
@@ -1402,31 +1251,13 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     int my = 140 - ((p->alt * 112) >> 8);
     oam_buf[MARK_SPR].attr0 = (u16)((u32)my & ATTR0_Y_MASK);
 
-    // ── Banners: intro countdown, finished stats, game over.
+    // ── Banners: game over, pause map. Free play shows toasts only.
     if (over) {
         int s = draw_text_raw(TEXT_SPR, 128, 120, 56, "GAME OVER");
         if ((frame >> 4) & 1u) {
             s = draw_text_raw(s, 128, 120, 80, "PRESS START");
         }
         hide_sprites(s, 128);
-    } else if (intro) {
-        char buf[24];
-        const char *s;
-        int t = state_timer;
-        if (t < INTRO_LEVEL_FRAMES) {
-            build_level_line(buf, level, 0);
-            s = buf;
-        } else if (t < INTRO_LEVEL_FRAMES + INTRO_COUNT_FRAMES) {
-            s = "3";
-        } else if (t < INTRO_LEVEL_FRAMES + 2 * INTRO_COUNT_FRAMES) {
-            s = "2";
-        } else if (t < INTRO_LEVEL_FRAMES + 3 * INTRO_COUNT_FRAMES) {
-            s = "1";
-        } else {
-            s = "GO!";
-        }
-        int next = draw_text_raw(TEXT_SPR, 128, 120, 70, s);
-        hide_sprites(next, 128);
     } else if (paused) {
         // Pause equipment/map screen: PAUSED header, 72x40 minimap,
         // red you-dot, yellow discovered-site markers, blinking hint.
@@ -1460,54 +1291,6 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         } else {
             hide_sprites(MAP_HINT_SPR, 128);
         }
-    } else if (finished) {
-        char l1[24], l2[20], l3[16], l4[16];
-        build_level_line(l1, level, 1);
-        // PRECISION <n>%
-        {
-            static const char PRE[] = { 'P', 'R', 'E', 'C', 'I', 'S', 'I', 'O', 'N', ' ' };
-            int n = 0;
-            for (int i = 0; i < 10; i++) l2[n++] = PRE[i];
-            n += utoa_divfree(l2 + n, (unsigned)fin_prec);
-            l2[n++] = '%';
-            l2[n] = 0;
-        }
-        // TIME MM:SS (division-free)
-        {
-            int mm = 0;
-            int ss = fin_secs;
-            while (ss >= 60) {
-                ss -= 60;
-                mm++;
-            }
-            while (mm >= 100) mm -= 100;
-            int m1 = 0, s1 = 0;
-            int mv = mm, sv = ss;
-            while (mv >= 10) { mv -= 10; m1++; }
-            while (sv >= 10) { sv -= 10; s1++; }
-            l3[0] = 'T'; l3[1] = 'I'; l3[2] = 'M'; l3[3] = 'E'; l3[4] = ' ';
-            l3[5] = (char)('0' + m1); l3[6] = (char)('0' + mv);
-            l3[7] = ':';
-            l3[8] = (char)('0' + s1); l3[9] = (char)('0' + sv);
-            l3[10] = 0;
-        }
-        // PICKUPS <n>
-        {
-            static const char PRE[] = { 'P', 'I', 'C', 'K', 'U', 'P', 'S', ' ' };
-            int n = 0;
-            for (int i = 0; i < 8; i++) l4[n++] = PRE[i];
-            n += utoa_divfree(l4 + n, (unsigned)fin_pickups);
-            l4[n] = 0;
-        }
-        int s = WEAPON_SPR;
-        s = draw_text_raw(s, 128, 120, 28, l1);
-        s = draw_text_raw(s, 128, 120, 48, l2);
-        s = draw_text_raw(s, 128, 120, 64, l3);
-        s = draw_text_raw(s, 128, 120, 80, l4);
-        if ((frame >> 4) & 1u) {
-            s = draw_text_raw(s, 128, 120, 104, "PRESS A");
-        }
-        hide_sprites(s, 128);
     } else {
         // Free play: discovery toast (banner pool is idle here).
         if (toast_timer > 0) {

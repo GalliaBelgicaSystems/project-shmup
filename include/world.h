@@ -31,3 +31,20 @@ void world_update_window(s32 px, s32 py);
 void world_window_origin(s32 *ox, s32 *oy);
 // Finite-world accessor: logical cell (0..255, 16px each) land? (for minimap)
 int world_cell_is_land(int cx, int cy);
+// ── Factions & territories (color-based, territory-based)
+// Owner ids: 0 neutral (starter), 1 RED, 2 BLUE, 3 GREEN. Territories are
+// 1024x1024-cell blocks (6x6 over the world), owner is a pure hash of the
+// block so it costs no storage and never changes. Center block forced
+// neutral so spawn is always friendly ground.
+#define FACTION_NEUTRAL 0
+#define FACTION_RED     1
+#define FACTION_BLUE    2
+#define FACTION_GREEN   3
+#define FACTION_COUNT   4
+int world_territory_owner(int cx, int cy);
+static inline const char *faction_name(int f) {
+    if (f == FACTION_RED) return "RED";
+    if (f == FACTION_BLUE) return "BLUE";
+    if (f == FACTION_GREEN) return "GREEN";
+    return "FREE";
+}

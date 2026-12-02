@@ -31,6 +31,20 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   through 4 levels (local 1 cell/px to whole world), discovered sites as
   yellow markers. START/B resumes.
 
+### Factions + territories (color-based, territory-based)
+- 4 owners: FREE (starter/neutral, white) + RED / BLUE / GREEN. Territories
+  are 1024x1024-cell blocks (6x6), owner is a pure block hash — no storage,
+  never changes. Center block forced FREE so spawn is friendly ground.
+- Every site carries its territory's faction; drones and patrols spawn in
+  their local faction's colors (same tiles, palbank tint via banks 3..5).
+- Pause map paints land by owner (white/red/blue/green, water stays blue)
+  and discovered-site markers match (yellow = free, faction colors = owned).
+  Discovery toasts lead with color on owned ground (`RED BASE`).
+- Standing/reputation is global WANTED heat for now (no per-faction scores
+  yet); garage repair and board rewards are territory-independent.
+- Still missing: per-faction standing, territory-dependent prices/pay,
+  faction patrol hostility by colors, HQ/airfields per territory.
+
 ### Locations foundation (`include/locations.h`, `source/locations.c`)
 - 64 seed-deterministic sites, uniform placement, stable index IDs:
   starter GARAGE at spawn + starter BASE nearby + spread garages/bunkers/

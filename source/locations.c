@@ -69,7 +69,7 @@ void locations_init(u32 seed) {
             locs[i].type = (u8)(1 + (int)(((h2 >> 24) * 6u) >> 8));
         }
         locs[i].flags = 0;
-        locs[i].faction = 0;
+        locs[i].faction = (u8)world_territory_owner(cx, cy);
         loc_n++;
     }
 }

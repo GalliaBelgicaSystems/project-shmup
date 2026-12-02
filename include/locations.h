@@ -5,7 +5,8 @@
 // the same cell for a given seed, so revisits are stable without storage.
 // State (discovered/looted) is plain flags in RAM — a roguelite run wipes
 // them on death; a future save.c can persist this struct verbatim.
-// `faction` reserves owner ids for the future factions/wanted system.
+// `faction` is the territory owner (FACTION_* in world.h): color identity
+// for sites, patrols and the pause map.
 #pragma once
 #include "gba.h"
 

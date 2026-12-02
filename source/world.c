@@ -279,3 +279,16 @@ int world_cell_is_land(int cx, int cy) {
 }
 
 #endif
+
+// Territory owner: pure hash of the 1024-cell block, shared by both world
+// paths (geography identity is seed-independent). Center block neutral.
+int world_territory_owner(int cx, int cy) {
+    if (cx < 0 || cy < 0 || cx >= WORLD_CELLS || cy >= WORLD_CELLS) return FACTION_NEUTRAL;
+    int bx = cx >> 10;
+    int by = cy >> 10;
+    if (bx == 3 && by == 3) return FACTION_NEUTRAL; // starter ground
+    u32 h = (u32)(bx * 73 + 11) * 374761393u + (u32)(by * 149 + 7) * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    return (int)((h >> 8) & 3u);
+}

@@ -117,6 +117,9 @@
 #define MAP_TILE_BASE      80
 #define MAP_DOT_TILE       140
 #define MAP_LOC_TILE       141   // yellow location marker (pause map)
+#define MAP_LOC_R_TILE     142   // faction markers: RED / BLUE / GREEN
+#define MAP_LOC_B_TILE     143
+#define MAP_LOC_G_TILE     144
 #define MARK_SLOT          21    // pause markers reuse score/health sprites
 #define MAP_SPR            72
 #define MAP_DOT_SPR        71
@@ -173,7 +176,7 @@ typedef struct {
     u8  kind;    // 0 = hostile drone, 1 = neutral patrol (aggroes when shot)
     u8  aggro;   // neutral only: 0 calm, 1 provoked (fights like a drone)
     u8  hp;      // hostile 1, neutral 2 (first hit provokes, second kills)
-    u8  pad;
+    u8  fac;     // territory faction (FACTION_*): sprite tint + map color
 } Enemy;
 // Heat (GTA wanted-lite): killing a neutral sets WANTED_TIME, decaying
 // 1/sec. While heat > 0 the hostile spawn cap grows by one.
@@ -201,6 +204,7 @@ static int toast_timer;      // frames left to show it (0 = hidden)
 static int heal_tick;        // garage repair throttle counter
 static u8 mark_x[9];         // pause-map location markers (screen px)
 static u8 mark_y[9];
+static u8 mark_f[9];         // marker faction (FACTION_*): tile color
 static int mark_n;
 static int gar_row;          // garage panel cursor (0 repair, 1 weapon)
 // Step 2 loot (fixed CACHE/WRECK caches, run-scoped via LOC_FLAG_LOOTED).
@@ -444,6 +448,14 @@ static void build_tiles(void) {
             tile_plot(MAP_LOC_TILE, x, y, 5);
         }
     }
+    // Faction marker tiles (same shape, RED / BLUE / GREEN).
+    for (int y = 1; y < 7; y++) {
+        for (int x = 1; x < 7; x++) {
+            tile_plot(MAP_LOC_R_TILE, x, y, 12);
+            tile_plot(MAP_LOC_B_TILE, x, y, 13);
+            tile_plot(MAP_LOC_G_TILE, x, y, 14);
+        }
+    }
     blob16(SHADOW_L_TILE, 200, 5);
     blob16(SHADOW_M_TILE, 100, 5);
     for (int y = 0; y < 8; y++) {
@@ -575,17 +587,29 @@ void game_init(void) {
     OBJ_PAL[9]  = RGB15(2, 3, 10);    // crate outline
     OBJ_PAL[10] = RGB15(9, 15, 29);   // crate blue
     OBJ_PAL[11] = RGB15(16, 22, 31);  // crate highlight
+    // Faction colors (map land + markers; enemy tint via banks 3..5).
+    OBJ_PAL[12] = RGB15(31, 5, 5);    // RED territory
+    OBJ_PAL[13] = RGB15(8, 12, 31);   // BLUE territory
+    OBJ_PAL[14] = RGB15(6, 26, 9);    // GREEN territory
     build_tiles();
 
     // Palette bank 1: mirror bank 0 with red slot 5 (enemy bullets).
     // Palette bank 2: mirror bank 0 with dark grey slot 5 (shadows).
+    // Banks 3..5: mirror bank 0 with faction-tinted slot 6 (RED/BLUE/GREEN
+    // enemies share the same tiles, recolored by palbank).
     for (int i = 0; i < 16; i++) {
         u16 c = OBJ_PAL[i];
         OBJ_PAL[16 + i] = c;
         OBJ_PAL[32 + i] = c;
+        OBJ_PAL[48 + i] = c;
+        OBJ_PAL[64 + i] = c;
+        OBJ_PAL[80 + i] = c;
     }
     OBJ_PAL[16 + 5] = RGB15(30, 6, 6);
     OBJ_PAL[32 + 5] = RGB15(10, 10, 12);
+    OBJ_PAL[48 + 6] = RGB15(31, 5, 5);
+    OBJ_PAL[64 + 6] = RGB15(8, 12, 31);
+    OBJ_PAL[80 + 6] = RGB15(6, 26, 9);
 
     // Initialize shadow OAM: hide all 128 sprites, then place static HUD slots once.
     for (int i = 0; i < 128; i++) {
@@ -707,6 +731,7 @@ static inline void spawn_enemy(s32 px, s32 py) {
                 e->aggro = 0;
                 e->hp = 1;
                 e->active = 1;
+                e->fac = (u8)world_territory_owner((int)(e->x >> 12), (int)(e->y >> 12));
                 aim_enemy_at(e, px, py);
                 active_enemies++;
                 break;
@@ -758,6 +783,7 @@ static inline void spawn_enemy(s32 px, s32 py) {
             e->aggro = 0;
             e->hp = 2;
             e->active = 1;
+            e->fac = (u8)world_territory_owner((int)(e->x >> 12), (int)(e->y >> 12));
             {
                 s32 a2 = (s32)((next_rand() & 255u) << 8);
                 s32 tx = e->x + ((isin(a2) * 51200) >> 8);
@@ -1268,9 +1294,19 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
                 } else if (Lc->type == LOC_WRECK) {
                     for (int k = 0; k < 11 && tn < 23; k++) toast_buf[tn++] = WHDR[k];
                 } else {
-                    for (int k = 0; k < 11 && tn < 23; k++) toast_buf[tn++] = DPRE[k];
-                    const char *nm = location_type_name(Lc->type);
-                    while (*nm && tn < 23) toast_buf[tn++] = *nm++;
+                    int lfac = Lc->faction;
+                    if (lfac) {
+                        // Territory color leads: RED BASE, BLUE BUNKER...
+                        const char *fn = faction_name(lfac);
+                        while (*fn && tn < 23) toast_buf[tn++] = *fn++;
+                        if (tn < 23) toast_buf[tn++] = ' ';
+                        const char *nm = location_type_name(Lc->type);
+                        while (*nm && tn < 23) toast_buf[tn++] = *nm++;
+                    } else {
+                        for (int k = 0; k < 11 && tn < 23; k++) toast_buf[tn++] = DPRE[k];
+                        const char *nm = location_type_name(Lc->type);
+                        while (*nm && tn < 23) toast_buf[tn++] = *nm++;
+                    }
                 }
                 toast_buf[tn] = 0;
                 toast_timer = 150;
@@ -1660,6 +1696,7 @@ void game_build_map_tiles(s32 px, s32 py) {
             if (my >= h) my = h - 1;
             mark_x[mark_n] = (u8)mx;
             mark_y[mark_n] = (u8)my;
+            mark_f[mark_n] = Lc->faction;
             mark_n++;
         }
     }
@@ -1676,7 +1713,12 @@ void game_build_map_tiles(s32 px, s32 py) {
                     int cell_x = ox + (tx * 8 + px8) * step;
                     int land = world_cell_is_land(cell_x, cell_y0) ||
                                world_cell_is_land(cell_x + hx, cell_y0 + hy);
-                    tile_plot(tile, px8, py8, land ? 15 : 10);
+                    int col = 10;
+                    if (land) {
+                        int own = world_territory_owner(cell_x, cell_y0);
+                        col = own ? 11 + own : 15;
+                    }
+                    tile_plot(tile, px8, py8, col);
                 }
             }
         }
@@ -1810,7 +1852,10 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         int ex = JX + ((cz * dx + sz * dy + (1 << 19)) >> 20);
         int ey = JY + ((-sz * dx + cz * dy + (1 << 19)) >> 20);
         draw_shadow(SHADOW_SPR + i, ex, ey, e->alt);
-        oam_set(ENEMY_SPR + i, ex - 8, ey - 8, ENEMY_TILE, ATTR1_SIZE_16, 1, 0);
+        {
+            int ebank = e->fac ? 2 + e->fac : 0; // RED->3 BLUE->4 GREEN->5
+            oam_set(ENEMY_SPR + i, ex - 8, ey - 8, ENEMY_TILE, ATTR1_SIZE_16, 1, ebank);
+        }
     }
 
     // HUD updates (only reformat digits when dirty).
@@ -1850,8 +1895,9 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         hide_sprites(SCORE_SPR, SCORE_SPR + 5);
         hide_sprites(HEALTH_SPR, HEALTH_SPR + 4);
         for (int i = 0; i < mark_n; i++) {
+            int mtile = mark_f[i] ? MAP_LOC_TILE + mark_f[i] : MAP_LOC_TILE;
             oam_set(MARK_SLOT + i, MAP_X0 + mark_x[i] - 4, MAP_Y0 + mark_y[i] - 4,
-                    MAP_LOC_TILE, ATTR1_SIZE_8, 0, 0);
+                    mtile, ATTR1_SIZE_8, 0, 0);
         }
         int s = draw_text_raw(MAP_TEXT_SPR, MAP_HINT_SPR, 120, 38, "PAUSED");
         hide_sprites(s, MAP_HINT_SPR);

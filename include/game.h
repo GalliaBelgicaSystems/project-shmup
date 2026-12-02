@@ -34,6 +34,8 @@ int  IWRAM_CALL game_update(PlayerState *p, u16 keys);
 void game_save_checkpoint(const PlayerState *p);
 int  game_load_checkpoint(PlayerState *p); // 1 if a valid save applied
 int  game_has_save(void);
+int  game_move_cap(void);  // per-axis speed cap (TUNED engine raises it)
+int  game_turn_cap(void);  // turn rate cap (NIMBLE engine raises it)
 void IWRAM_CALL game_prepare_draw(const PlayerState *p);
 void IWRAM_CALL game_commit_draw(void);
 int  game_is_over(void);

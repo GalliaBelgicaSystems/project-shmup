@@ -123,7 +123,8 @@ static void player_update(PlayerState *p, u16 keys) {
     }
 
     // Division-free turn smoothing in 8-bit sub-precision (zero drift deadzone).
-    s32 target_rate_fp = (turn * MAX_RATE) << 8;
+    // NIMBLE engine raises the cap via game_turn_cap() (default MAX_RATE).
+    s32 target_rate_fp = (turn * game_turn_cap()) << 8;
     p->yaw_rate_fp = approach_fp8(p->yaw_rate_fp, target_rate_fp, YAW_SMOOTH_FP8);
     p->yaw += p->yaw_rate_fp >> 8;
 
@@ -153,10 +154,12 @@ static void player_update(PlayerState *p, u16 keys) {
     // Drag toward hover + per-axis speed cap (both shifts, zero division).
     p->vx -= (p->vx * DRAG_FP8) >> 8;
     p->vy -= (p->vy * DRAG_FP8) >> 8;
-    if (p->vx > MAX_VEL) p->vx = MAX_VEL;
-    else if (p->vx < -MAX_VEL) p->vx = -MAX_VEL;
-    if (p->vy > MAX_VEL) p->vy = MAX_VEL;
-    else if (p->vy < -MAX_VEL) p->vy = -MAX_VEL;
+    // TUNED engine raises the cap via game_move_cap() (default MAX_VEL).
+    int mvc = game_move_cap();
+    if (p->vx > mvc) p->vx = mvc;
+    else if (p->vx < -mvc) p->vx = -mvc;
+    if (p->vy > mvc) p->vy = mvc;
+    else if (p->vy < -mvc) p->vy = -mvc;
     p->px = clamp_world(p->px + p->vx);
     p->py = clamp_world(p->py + p->vy);
 

@@ -77,13 +77,27 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   (64px) repairs +1 HP/s but only while hovering low (alt < 64).
   Roguelite death wipes run incl. discovery (new-game-vs-retry split parked).
 
-### Garage panel (`ST_GARAGE` in `source/game.c`)
-- A at a garage (low hover, 48px) opens the service panel: REPAIR row
-  (A heals to max), weapon row (LEFT/RIGHT swaps once unlocked), SAVE row
-  (A writes the SRAM checkpoint), `CARGO n/8` count + `LOOT <last>` lines.
-  B/START exits, HUD redraws.
-- SPREAD starts locked: SELECT and the garage weapon row do nothing until
-  the SCATTER cache loot unlocks it (loot makes progression real).
+### Garage + equipment shop (`source/garage.c`, `ST_GARAGE`/`ST_SHOP`)
+- A at a garage (low hover, 48px) opens the panel: REPAIR / SHOP / SAVE +
+  `CARGO n/8` + `CR n` wallet. SHOP lists GUN/ARMOR/ENG rows: LEFT/RIGHT
+  previews, A buys+equips (or equips owned), `NEED n` when short. B/START
+  backs out to the garage, HUD redraws. Same OAM borrow, no new art.
+- v1 set (one heli, `include/equipment.h`): MG (60, fire rate) / AUTO (120,
+  velocity+range), ALLOY (60, every 3rd hit halved) / HEAVY (120, +25 max
+  HP), TUNED (80, +move cap) / NIMBLE (100, +turn rate). SPREAD still needs
+  its SCATTER cache loot; stock kit is free.
+- Credits feed from both contracts (30/20/25 +5 friend bonus) and salvage
+  (SALVAGE item +25, cargo overflow +5), cap 9999, shown in shop + garage.
+- Effects read live: MG cooldown, AUTO ballistics, ALLOY hit cycle, TUNED/
+  NIMBLE caps via `game_move_cap`/`game_turn_cap` in `main.c`.
+
+### Modules (game.c is coordinator, not owner)
+- `equipment.h`: slot/level/price/name defs only, no state.
+- `inventory.c`: cargo 8, credits wallet, owned bits, equipped levels, save
+  pack/unpack of its blob region.
+- `missions.c`: contract state machine (offer/progress/drop + reward hooks).
+- `garage.c`: main/shop cursor, preview cycling, row text, buy rules.
+- game.c keeps rendering, score/toast/standing/heat, world queries, saves.
 
 ### Fixed loot at CACHE/WRECK sites (step 2)
 - Unlooted CACHE/WRECK within 48px at low hover: A loots it, sets
@@ -98,10 +112,10 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
 
 ## 2. MISSING (vision gap)
 
-### Garage menu — panel ships, services partial
-- Panel ships (repair + weapon swap + cargo/loot lines). Still missing:
-  refuel, armour/radar/engine/special/utility slots, prices, cockpit
-  preview, full `docs/equipment.md` equip-from-cargo UI.
+### Garage menu — real shop ships, services partial
+- Shop ships (6 upgrades, credits, buy/equip, wallet display). Still missing:
+  refuel, radar/special/utility slots, secondary weapons, cockpit preview,
+  equip-from-cargo loadouts.
 
 ### Mission board (`ST_BOARD` in `source/game.c`)
 - A at a BASE (low hover, 48px) opens the board: deterministic offer per
@@ -134,10 +148,10 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   installations that fight back, regional consequences, suspicion meter
   (binary calm/hostile for now), de-aggro by outrunning.
 
-### Persistence — garage checkpoints (`source/save.c`, SRAM)
-- 116-byte blob at 0x0E000000 (`JETSAV01` magic + version + additive
-  checksum): score, hp/max-hp, weapon/unlocks/passives, cargo 8, last loot,
-  standing, all 64 location flags, player pos/alt, seed. Verified on write.
+### Persistence — v2 checkpoints (credits + loadout)
+- 116-byte v2 blob (`JETSAV02`, old v1 rejected): adds credits u16 +
+  equipped gun/armor/eng + owned bits in the former reserved bytes, same size.
+  Score, hp/max-hp, unlocks, cargo 8, standings, flags, pos/alt all resume.
 - Garage panel third row: A on SAVE writes the checkpoint (`SAVED` toast).
   Boot auto-loads it (`LOADED`, hover + 1.5 s grace); game over offers
   `A LOAD` when valid, START starts fresh AND wipes SRAM (single-life rule).
@@ -145,10 +159,10 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
   and wanted heat die with you; the world, loot and reputation persist).
 - Still missing: multiple slots, build codes, SRAM wear care.
 
-### Economy + progression — not started
-- No money, fuel, ammo, repair kits, materials, scrap; no helicopter models
-  (scout/attack/transport); no base upgrades; drone difficulty does not yet
-  scale per region.
+### Economy + progression — credits live
+- Credits earn (contracts + salvage) and spend (garage shop) now. Still no
+  fuel, ammo, repair kits, materials, scrap; no helicopter models
+  (scout/attack/transport); no base upgrades.
 
 ### Presentation gaps
 - No audio driver (all feedback is visual). Minimap max zoom sparsely
@@ -156,7 +170,7 @@ sandbox. This doc tracks the gap between that vision and the ROM as of
 
 ## 3. Suggested build order (next slices)
 
-1. ~~Garage panel~~ ships (repair/weapon/cargo lines; refuel/equip next).
+1. ~~Garage panel + equipment shop~~ ships (6 upgrades, credits, modules).
 2. ~~Fixed loot at CACHE/WRECK + 8-slot cargo~~ ships (drone drops next).
 3. ~~Mission board at BASE~~ ships v1 (3 contract types, auto-reward;
    chains/turn-ins/assaults next).

@@ -1,6 +1,6 @@
 # Equipment & Loot Design (planes as looter-shooter builds)
 
-Status: **partial — fixed CACHE/WRECK loot + garage panel ship** (step 2).
+Status: **partial — v1 shop ships** (3 slots x upgrades, credits, modules).
 This doc proposes the full equipment / capacity system: loot drops from
 drones, build-defining slots, and how it fits the GBA constraints.
 Shipping now: 6 fixed-cache items, 8-slot cargo, SPREAD unlock, PLATE max HP,

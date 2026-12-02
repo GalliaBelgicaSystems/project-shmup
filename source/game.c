@@ -30,6 +30,10 @@
 #include "math_fp.h"
 #include "locations.h"
 #include "save.h"
+#include "inventory.h"
+#include "missions.h"
+#include "garage.h"
+#include "equipment.h"
 
 #if __has_include("jet_sprite.h")
 #include "jet_sprite.h"
@@ -96,15 +100,10 @@
 #define ST_PAUSED          3
 #define ST_GARAGE          4
 #define ST_BOARD           5
-// Step 3 contracts (mission board at BASE sites, run-scoped, no save yet).
+#define ST_SHOP            6
+// (Contract tuning MST_*/RW_*/DESTROY_NEED lives in missions.h; the
+// 128-slot OAM map is documented at the top of this file.)
 // Archipelago watch (region/atoll entry toasts, last seen; -1 = none yet).
-#define MST_DESTROY        0   // kill N drones anywhere
-#define MST_RECON          1   // discover target site
-#define MST_RECOVER        2   // loot target CACHE/WRECK
-#define DESTROY_NEED       3
-#define RW_DESTROY         300
-#define RW_RECON           200
-#define RW_RECOVER         250
 // Garage interaction range (px) and ceiling: low hover, landing later.
 #define GARAGE_RANGE_SQ    (48 * 48)
 #define GARAGE_MAX_ALT     64
@@ -218,40 +217,27 @@ static u8 mark_x[9];         // pause-map location markers (screen px)
 static u8 mark_y[9];
 static u8 mark_f[9];         // marker faction (FACTION_*): tile color
 static int mark_n;
-static int gar_row;          // garage panel cursor (0 repair, 1 weapon)
 // Step 2 loot (fixed CACHE/WRECK caches, run-scoped via LOC_FLAG_LOOTED).
 // Item ids are stable per site: CACHE cycles weapon-ish, WRECK survival-ish.
+// Storage lives in inventory.c; game.c applies the effects.
 #define LOOT_NONE    0
 #define LOOT_SCATTER 1   // unlocks SPREAD, auto-equips
-#define LOOT_PLATE   2   // +25 max HP (cap 150)
+#define LOOT_PLATE   2   // +25 max HP (cap 150, stacks with HEAVY armor)
 #define LOOT_MAGNET  3   // +pickup radius
 #define LOOT_BELT    4   // +bullet range
-#define LOOT_SALVAGE 5   // +250 score
+#define LOOT_SALVAGE 5   // +250 score +25 credits
 #define LOOT_REPAIR  6   // full heal
-#define CARGO_MAX    8
 #define LOOT_MAX_HP  150
-static u8 cargo[CARGO_MAX];
-static int cargo_n;
 static int spread_unlocked;
 static int max_hp;
+static int has_plate;      // PLATE loot found (armor HEAVY stacks on top)
 static int has_magnet;
 static int has_belt;
+static int hit_cycle;      // ALLOY armor: every 3rd hit halved
 static int last_loot;
 static int loot_hint_cd;
-// Active contract (0 = none). Offer is generated on board entry from giver.
-static int mission_active;
-static int mission_type;
-static int mission_target;    // loc index, -1 for DESTROY
-static int mission_progress;
-static int mission_needed;
-static int mission_reward;
-static int mission_giver;
-static int board_offer;       // offer type while board open, -1 = show active
 static int last_region;
 static int last_atoll;
-static int board_target;
-static int board_needed;
-static int board_reward;
 
 static u32 score;
 static int health;
@@ -495,10 +481,11 @@ static int near_garage(s32 px, s32 py, int alt);
 void game_save_checkpoint(const PlayerState *p);
 int game_load_checkpoint(PlayerState *p);
 int game_has_save(void);
+static void recompute_maxhp(void);
+static int fire_cool(void);
 static int near_base(s32 px, s32 py, int alt);
 static int near_lootable(s32 px, s32 py, int alt);
-static void board_make_offer(int giver);
-static void mission_pay(int reward);
+static void mission_pay(int reward, int type);
 static int fmt_standing(char *dst, int v, int cap);
 static int loot_item_for(int loc_i);
 static const char *loot_name(int item);
@@ -564,22 +551,17 @@ static void clear_field(void) {
     health_dirty = 1;
     weapon = WEAPON_STRAIGHT;
     spread_unlocked = 0;   // SCATTER cache unlocks SPREAD (step 2 loot)
-    mission_active = 0;
-    mission_type = MST_DESTROY;
-    mission_target = -1;
-    mission_progress = 0;
-    mission_needed = DESTROY_NEED;
-    mission_reward = RW_DESTROY;
-    mission_giver = -1;
-    board_offer = MST_DESTROY;
-    board_target = -1;
-    board_needed = DESTROY_NEED;
-    board_reward = RW_DESTROY;
+    inv_reset();           // cargo, credits, owned, equipped
+    mis_reset();           // contracts live in missions.c now
+    gar_reset();
+    gar_shop_reset();
     last_region = -1;
     last_atoll = -1;
-    cargo_n = 0;
+    has_plate = 0;
     has_magnet = 0;
     has_belt = 0;
+    hit_cycle = 0;
+    max_hp = 100;
     last_loot = LOOT_NONE;
     loot_hint_cd = 0;
     heat = 0;
@@ -592,7 +574,6 @@ static void clear_field(void) {
     toast_buf[0] = 0;
     heal_tick = 0;
     mark_n = 0;
-    gar_row = 0;
     state = ST_PLAY;
 }
 
@@ -694,9 +675,15 @@ static inline void fire_one_bullet(s32 px, s32 py, s32 yaw, int palt) {
         s32 c = icos(yaw);
         bullets[i].x = clamp_world(px + ((s * 5120) >> 8)); // 20 px ahead of nose
         bullets[i].y = clamp_world(py - ((c * 5120) >> 8));
-        bullets[i].vx = (s16)((s * BULLET_SPEED) >> 8);
-        bullets[i].vy = (s16)(-((c * BULLET_SPEED) >> 8));
-        bullets[i].life = (u8)(has_belt ? BULLET_LIFE + 30 : BULLET_LIFE);
+        {   // AUTOCANNON: faster, longer-ranged bolts (BELT stacks on top).
+            int auto_gun = (inv_equipped(SLOT_GUN) == 2);
+            int spd = auto_gun ? 1500 : BULLET_SPEED;
+            int life = (auto_gun ? BULLET_LIFE + 20 : BULLET_LIFE) +
+                       (has_belt ? 30 : 0);
+            bullets[i].vx = (s16)((s * spd) >> 8);
+            bullets[i].vy = (s16)(-((c * spd) >> 8));
+            bullets[i].life = (u8)life;
+        }
         bullets[i].alt = (u8)palt;
         active_bullets++;
         return;
@@ -976,22 +963,20 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                     score += KILL_SCORE;
                     if (score > MAX_SCORE) score = MAX_SCORE;
                     score_dirty = 1;
-                    // DESTROY contract: count kills anywhere, auto-pay.
-                    if (mission_active && mission_type == MST_DESTROY) {
-                        mission_progress++;
-                        if (mission_progress >= mission_needed) {
-                            mission_active = 0;
-                            mission_target = -1;
-                            mission_progress = 0;
-                            mission_pay(mission_reward);
+                    // DESTROY contract: missions.c counts, game.c pays.
+                    {
+                        int rw = mis_on_kill();
+                        if (rw > 0) {
+                            mission_pay(rw, MST_DESTROY);
                             contract_done = 1;
-                        } else {
+                        } else if (mis_has() && mis_type() == MST_DESTROY) {
                             static const char KPRE[] = { 'K','I','L','L',' ' };
                             int tn = 0;
                             for (int k = 0; k < 5 && tn < 23; k++) toast_buf[tn++] = KPRE[k];
-                            toast_buf[tn++] = (char)('0' + (mission_progress > 9 ? 9 : mission_progress));
+                            int mp = mis_prog(), mn = mis_need();
+                            toast_buf[tn++] = (char)('0' + (mp > 9 ? 9 : mp));
                             toast_buf[tn++] = '/';
-                            toast_buf[tn++] = (char)('0' + (mission_needed > 9 ? 9 : mission_needed));
+                            toast_buf[tn++] = (char)('0' + (mn > 9 ? 9 : mn));
                             toast_buf[tn] = 0;
                             toast_timer = 90;
                         }
@@ -1039,7 +1024,13 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
             for (int k = 0; k < MAX_EBULLETS; k++) ebullets[k].life = 0;
             active_ebullets = 0;
             invuln = 120;
-            health -= 10;
+            {   // ALLOY armor halves every 3rd hit (cycle 0,1,2, no division).
+                int dmg = 10;
+                hit_cycle++;
+                if (hit_cycle >= 3) hit_cycle = 0;
+                if (inv_equipped(SLOT_ARMOR) == 1 && hit_cycle == 2) dmg = 5;
+                health -= dmg;
+            }
             if (health <= 0) {
                 health = 0;
                 over = 1;
@@ -1106,7 +1097,7 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
         near_garage(p->px, p->py, p->alt)) {
         // Enter garage: low hover at a garage site opens the panel.
         state = ST_GARAGE;
-        gar_row = 0;
+        gar_reset();
         prev_keys = keys;
         return 0;
     }
@@ -1115,52 +1106,24 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
         if (bi >= 0) {
             // Enter board: offer when free, active contract view when busy.
             state = ST_BOARD;
-            mission_giver = bi;
-            if (!mission_active) board_make_offer(bi);
+            if (!mis_has()) mis_offer(bi);
             prev_keys = keys;
             return 0;
         }
     }
     if (state == ST_BOARD) {
         // Board: A accepts the offer (or drops the active contract),
-        // B/START leaves. One active contract at a time, auto-rewarded.
+        // B/START leaves. Rules live in missions.c; game.c pays/toasts.
         if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
-            if (mission_active) {
-                mission_active = 0;
-                mission_target = -1;
-                mission_progress = 0;
+            if (mis_has()) {
+                mis_drop();
                 static const char DR[] = { 'D','R','O','P','P','E','D' };
                 int tn = 0;
                 for (int k = 0; k < 7 && tn < 23; k++) toast_buf[tn++] = DR[k];
                 toast_buf[tn] = 0;
                 toast_timer = 120;
             } else {
-                mission_active = 1;
-                mission_type = board_offer;
-                mission_target = board_target;
-                mission_needed = board_needed;
-                mission_reward = board_reward;
-                mission_progress = 0;
-                // Offer was built from live state at entry; revalidate the
-                // target here in case it resolved between entry and accept.
-                if (mission_type == MST_RECON && mission_target >= 0) {
-                    const Location *Lt = locations_get(mission_target);
-                    if (Lt->flags & LOC_FLAG_DISCOVERED) {
-                        mission_type = MST_DESTROY;
-                        mission_target = -1;
-                        mission_needed = DESTROY_NEED;
-                        mission_reward = RW_DESTROY;
-                    }
-                }
-                if (mission_type == MST_RECOVER && mission_target >= 0) {
-                    const Location *Lt = locations_get(mission_target);
-                    if (Lt->flags & LOC_FLAG_LOOTED) {
-                        mission_type = MST_DESTROY;
-                        mission_target = -1;
-                        mission_needed = DESTROY_NEED;
-                        mission_reward = RW_DESTROY;
-                    }
-                }
+                mis_accept();
                 static const char ACC[] = { 'A','C','C','E','P','T','E','D' };
                 int tn = 0;
                 for (int k = 0; k < 8 && tn < 23; k++) toast_buf[tn++] = ACC[k];
@@ -1178,25 +1141,20 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
         return 0;
     }
     if (state == ST_GARAGE) {
-        // Garage panel: UP/DOWN cursor, LEFT/RIGHT switches weapon,
-        // A repairs (row 0) or writes the SRAM checkpoint (row 2).
-        if ((keys & KEY_UP) && !(prev_keys & KEY_UP)) {
-            if (gar_row > 0) gar_row--;
-        }
-        if ((keys & KEY_DOWN) && !(prev_keys & KEY_DOWN)) {
-            if (gar_row < 2) gar_row++;
-        }
-        if ((keys & KEY_LEFT) && !(prev_keys & KEY_LEFT)) {
-            weapon = WEAPON_STRAIGHT;
-        }
-        if ((keys & KEY_RIGHT) && !(prev_keys & KEY_RIGHT)) {
-            if (spread_unlocked) weapon = WEAPON_SPREAD;
-        }
+        // Garage main: REPAIR / SHOP / SAVE (cursor in garage.c).
+        // Weapon swaps moved into the shop gun row.
+        if ((keys & KEY_UP) && !(prev_keys & KEY_UP)) gar_move(-1);
+        if ((keys & KEY_DOWN) && !(prev_keys & KEY_DOWN)) gar_move(1);
         if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
-            if (gar_row == 0 && health < max_hp) {
+            if (gar_row() == 0 && health < max_hp) {
                 health = max_hp;
                 health_dirty = 1;
-            } else if (gar_row == 2) {
+            } else if (gar_row() == 1) {
+                state = ST_SHOP;
+                gar_shop_reset();
+                prev_keys = keys;
+                return 0;
+            } else if (gar_row() == 2) {
                 game_save_checkpoint(p);
             }
         }
@@ -1204,6 +1162,54 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
             ((keys & KEY_START) && !(prev_keys & KEY_START))) {
             state = ST_PLAY;
             score_dirty = 1;  // garage borrowed score/health sprites
+            health_dirty = 1;
+        }
+        prev_keys = keys;
+        return 0;
+    }
+    if (state == ST_SHOP) {
+        // Equipment shop: UP/DOWN rows, LEFT/RIGHT preview, A buys+equips.
+        if ((keys & KEY_UP) && !(prev_keys & KEY_UP)) gar_shop_move(-1);
+        if ((keys & KEY_DOWN) && !(prev_keys & KEY_DOWN)) gar_shop_move(1);
+        if ((keys & KEY_LEFT) && !(prev_keys & KEY_LEFT)) gar_shop_opt(-1);
+        if ((keys & KEY_RIGHT) && !(prev_keys & KEY_RIGHT)) gar_shop_opt(1);
+        if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
+            int r = gar_buy();
+            if (r > 0) {
+                recompute_maxhp();
+                static const char EQ[] = { 'E','Q','U','I','P','P','E','D' };
+                int tn = 0;
+                for (int k = 0; k < 8 && tn < 23; k++) toast_buf[tn++] = EQ[k];
+                toast_buf[tn] = 0;
+                toast_timer = 90;
+            } else if (r == 0) {
+                static const char AL[] = { 'A','L','R','E','A','D','Y' };
+                int tn = 0;
+                for (int k = 0; k < 7 && tn < 23; k++) toast_buf[tn++] = AL[k];
+                toast_buf[tn] = 0;
+                toast_timer = 60;
+            } else {
+                static const char ND[] = { 'N','E','E','D',' ' };
+                int tn = 0;
+                for (int k = 0; k < 5 && tn < 23; k++) toast_buf[tn++] = ND[k];
+                int lack = gar_lacking();
+                int h = 0;
+                while (lack >= 100 && tn < 23) { lack -= 100; h++; }
+                if (h > 0 && tn < 23) toast_buf[tn++] = (char)('0' + h);
+                int t = 0;
+                while (lack >= 10 && tn < 23) { lack -= 10; t++; }
+                if ((h > 0 || t > 0) && tn < 23) toast_buf[tn++] = (char)('0' + t);
+                if (tn < 23) toast_buf[tn++] = (char)('0' + lack);
+                toast_buf[tn] = 0;
+                toast_timer = 90;
+            }
+            prev_keys = keys;
+            return 0;
+        }
+        if (((keys & KEY_B) && !(prev_keys & KEY_B)) ||
+            ((keys & KEY_START) && !(prev_keys & KEY_START))) {
+            state = ST_GARAGE;
+            score_dirty = 1;  // shop borrows the same HUD/text slots
             health_dirty = 1;
         }
         prev_keys = keys;
@@ -1226,16 +1232,14 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
             locations_set_looted(li);
             locations_set_discovered(li);
             last_loot = item;
-            if (cargo_n < CARGO_MAX) {
-                cargo[cargo_n++] = (u8)item;
+            if (inv_add((u8)item)) {
                 if (item == LOOT_SCATTER) {
                     spread_unlocked = 1;
                     weapon = WEAPON_SPREAD;
                 } else if (item == LOOT_PLATE) {
-                    max_hp += 25;
-                    if (max_hp > LOOT_MAX_HP) max_hp = LOOT_MAX_HP;
-                    health += 25;
-                    if (health > max_hp) health = max_hp;
+                    has_plate = 1;
+                    recompute_maxhp();
+                    health = max_hp;
                 } else if (item == LOOT_MAGNET) {
                     has_magnet = 1;
                 } else if (item == LOOT_BELT) {
@@ -1243,15 +1247,17 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
                 } else if (item == LOOT_SALVAGE) {
                     score += 250;
                     if (score > MAX_SCORE) score = MAX_SCORE;
+                    inv_earn(25);
                 } else if (item == LOOT_REPAIR) {
                     health = max_hp;
                 }
                 score_dirty = 1;
                 health_dirty = 1;
             } else {
-                // Cargo full: auto-salvage to score (no storage, no loss).
+                // Cargo full: auto-salvage to score + a few credits.
                 score += 50;
                 if (score > MAX_SCORE) score = MAX_SCORE;
+                inv_earn(5);
                 score_dirty = 1;
             }
             // Toast names the find (font-safe A-Z/space only).
@@ -1259,7 +1265,7 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
                 static const char LPRE[] = { 'L','O','O','T',' ' };
                 int tn = 0;
                 for (int k = 0; k < 5 && tn < 23; k++) toast_buf[tn++] = LPRE[k];
-                if (cargo_n >= CARGO_MAX && item != LOOT_NONE) {
+                if (inv_cargo_n() >= CARGO_MAX && item != LOOT_NONE) {
                     static const char SV[] = { 'S','A','L','V','A','G','E','D' };
                     for (int k = 0; k < 8 && tn < 23; k++) toast_buf[tn++] = SV[k];
                 } else {
@@ -1270,12 +1276,9 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
                 toast_timer = 150;
             }
             // RECOVER contract: looting the exact target site pays out.
-            if (mission_active && mission_type == MST_RECOVER &&
-                mission_target == li) {
-                mission_active = 0;
-                mission_target = -1;
-                mission_progress = 0;
-                mission_pay(mission_reward);
+            {
+                int rw = mis_on_loot(li);
+                if (rw > 0) mission_pay(rw, MST_RECOVER);
             }
             prev_keys = keys;
             return 0;
@@ -1288,7 +1291,7 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
             fire_player_spread(p->px, p->py, p->yaw, p->alt);
         else
             fire_player_bullet(p->px, p->py, p->yaw, p->alt);
-        cool = FIRE_COOL;
+        cool = fire_cool();   // MG halves the gap
     }
 #else
     if ((keys & KEY_B) && !cool) {
@@ -1296,7 +1299,7 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
             fire_player_spread(p->px, p->py, p->yaw, p->alt);
         else
             fire_player_bullet(p->px, p->py, p->yaw, p->alt);
-        cool = FIRE_COOL;
+        cool = fire_cool();
     }
 #endif
     spawn_enemy(p->px, p->py);
@@ -1366,12 +1369,9 @@ int IWRAM_CODE game_update(PlayerState *p, u16 keys) {
                 toast_buf[tn] = 0;
                 toast_timer = 150;
                 // RECON contract: discovering the exact target site pays out.
-                if (mission_active && mission_type == MST_RECON &&
-                    mission_target == i) {
-                    mission_active = 0;
-                    mission_target = -1;
-                    mission_progress = 0;
-                    mission_pay(mission_reward);
+                {
+                    int rw = mis_on_discover(i);
+                    if (rw > 0) mission_pay(rw, MST_RECON);
                 }
             }
             // Garage repair needs a low hover (landing comes with the
@@ -1615,57 +1615,7 @@ static int near_base(s32 px, s32 py, int alt) {
     return -1;
 }
 
-// Contract offer for a giver BASE: deterministic per base index, with
-// live fallbacks (taken sites are skipped at accept time, not here).
-// RECON wants any undiscovered site; RECOVER wants any unlooted cache/wreck.
-static void board_make_offer(int giver) {
-    int n = locations_count();
-    int want = giver % 3;
-    if (want < 0) want += 3;
-    board_offer = want;
-    board_target = -1;
-    board_needed = DESTROY_NEED;
-    board_reward = RW_DESTROY;
-    if (want == MST_RECON) {
-        // Prefer the giver's own region (local work), then anywhere.
-        int gr = locations_get(giver)->region;
-        for (int pass = 0; pass < 2 && board_target < 0; pass++) {
-            for (int i = 0; i < n; i++) {
-                if (i == giver) continue;
-                const Location *Lc = locations_get(i);
-                if (pass == 0 && Lc->region != gr) continue;
-                if (Lc->flags & LOC_FLAG_DISCOVERED) continue;
-                board_target = i;
-                break;
-            }
-        }
-        if (board_target < 0) {
-            board_offer = MST_DESTROY;
-            return;
-        }
-        board_needed = 1;
-        board_reward = RW_RECON;
-    } else if (want == MST_RECOVER) {
-        int gr = locations_get(giver)->region;
-        for (int pass = 0; pass < 2 && board_target < 0; pass++) {
-            for (int i = 0; i < n; i++) {
-                const Location *Lc = locations_get(i);
-                if (pass == 0 && Lc->region != gr) continue;
-                if (Lc->flags & LOC_FLAG_LOOTED) continue;
-                if (Lc->type != LOC_CACHE && Lc->type != LOC_WRECK) continue;
-                board_target = i;
-                break;
-            }
-        }
-        if (board_target < 0) {
-            board_offer = MST_DESTROY;
-            return;
-        }
-        board_needed = 1;
-        board_reward = RW_RECOVER;
-    }
-}
-
+// (Contract offers moved to missions.c; game.c keeps pay/toast/score.)
 // Signed -50..+50 formatter (no division): writes sign + digits, returns len.
 static int fmt_standing(char *dst, int v, int cap) {
     int n = 0;
@@ -1678,14 +1628,23 @@ static int fmt_standing(char *dst, int v, int cap) {
     return n;
 }
 
-// Reward helper: score credit (+50 when the giver's faction likes you),
-// +10 standing with the giver, done toast naming the faction when owned.
-static void mission_pay(int reward) {
+// Mission credits: DESTROY 30 / RECON 20 / RECOVER 25 (+5 friend bonus).
+static const int MIS_CRED[3] = { 30, 20, 25 };
+
+// Reward helper: score + credits (+50 score when the giver's faction likes
+// you), +10 standing with the giver, done toast naming the faction.
+static void mission_pay(int reward, int type) {
     int gfac = FACTION_NEUTRAL;
-    if (mission_giver >= 0 && mission_giver < locations_count())
-        gfac = locations_get(mission_giver)->faction;
+    int giver = mis_giver();
+    if (giver >= 0 && giver < locations_count())
+        gfac = locations_get(giver)->faction;
     if (gfac != FACTION_NEUTRAL && standing[gfac] > 0)
         reward += STAND_BONUS;
+    if (type >= 0 && type <= MST_RECOVER) {
+        int cr = MIS_CRED[type];
+        if (gfac != FACTION_NEUTRAL && standing[gfac] > 0) cr += 5;
+        inv_earn(cr);
+    }
     score += (u32)reward;
     if (score > MAX_SCORE) score = MAX_SCORE;
     score_dirty = 1;
@@ -1707,11 +1666,33 @@ static void mission_pay(int reward) {
     toast_timer = 150;
 }
 
-// ── SRAM checkpoints (116-byte blob, see save.h)
-// 0..7 magic JETSAV01, 8 version, 9 cargo_n, 10..17 cargo, 18 spread,
-// 19 max_hp, 20 health, 21 weapon, 22 magnet, 23 belt, 24 last_loot,
-// 25..27 standing[1..3], 28..31 score, 32..95 location flags,
-// 96..103 px/py, 104 alt, 108..111 seed, 115 checksum.
+// Loadout-derived tuning (inventory equipped levels, division-free).
+static void recompute_maxhp(void) {
+    max_hp = 100 + (has_plate ? 25 : 0) +
+             (inv_equipped(SLOT_ARMOR) == 2 ? 25 : 0);
+    if (max_hp > LOOT_MAX_HP) max_hp = LOOT_MAX_HP;
+    if (health > max_hp) health = max_hp;
+    health_dirty = 1;
+}
+
+static int fire_cool(void) {
+    return inv_equipped(SLOT_GUN) == 1 ? 8 : FIRE_COOL;
+}
+
+int game_move_cap(void) {
+    return inv_equipped(SLOT_ENG) == 1 ? 860 : 720;
+}
+
+int game_turn_cap(void) {
+    return inv_equipped(SLOT_ENG) == 2 ? 880 : 720;
+}
+
+// ── SRAM checkpoints (116-byte v2 blob, see save.h)
+// 0..7 magic JETSAV02, 8 version=2, 18 spread, 19 max_hp, 20 health,
+// 21 weapon, 22 magnet, 23 belt, 24 last_loot, 25..27 standing[1..3],
+// 28..31 score, 32..95 location flags, 96..103 px/py, 104 alt,
+// 105..106 credits, 107/112/113 equipped gun/armor/eng, 114 owned bits,
+// 108..111 seed, 115 checksum. Cargo region via inv_pack/unpack.
 static void put32(u8 *d, int o, u32 v) {
     d[o] = (u8)(v & 255u);
     d[o + 1] = (u8)((v >> 8) & 255u);
@@ -1733,10 +1714,9 @@ void game_save_checkpoint(const PlayerState *p) {
     u8 d[SAVE_SIZE];
     for (int i = 0; i < SAVE_SIZE; i++) d[i] = 0;
     d[0] = 'J'; d[1] = 'E'; d[2] = 'T'; d[3] = 'S';
-    d[4] = 'A'; d[5] = 'V'; d[6] = '0'; d[7] = '1';
-    d[8] = 1;
-    d[9] = (u8)cargo_n;
-    for (int i = 0; i < CARGO_MAX; i++) d[10 + i] = cargo[i];
+    d[4] = 'A'; d[5] = 'V'; d[6] = '0'; d[7] = '2';
+    d[8] = 2;
+    inv_pack(d);
     d[18] = (u8)(spread_unlocked ? 1 : 0);
     d[19] = (u8)max_hp;
     d[20] = (u8)health;
@@ -1777,14 +1757,15 @@ void game_save_checkpoint(const PlayerState *p) {
 int game_load_checkpoint(PlayerState *p) {
     u8 d[SAVE_SIZE];
     if (!save_read(d)) return 0;
-    if (d[8] != 1) return 0;
+    if (d[8] != 2) return 0;   // v1 saves do not carry wallet/loadout
     clear_field();
-    cargo_n = d[9] > CARGO_MAX ? CARGO_MAX : (int)d[9];
-    for (int i = 0; i < CARGO_MAX; i++) cargo[i] = d[10 + i];
+    inv_unpack(d);
     spread_unlocked = d[18] ? 1 : 0;
-    max_hp = (int)d[19];
-    if (max_hp < 100) max_hp = 100;
-    if (max_hp > LOOT_MAX_HP) max_hp = LOOT_MAX_HP;
+    {   // Plate (loot) vs HEAVY (armor) stack: derive plate from the rest.
+        int base = 100 + (inv_equipped(SLOT_ARMOR) == 2 ? 25 : 0);
+        has_plate = ((int)d[19] > base) ? 1 : 0;
+    }
+    recompute_maxhp();
     health = (int)d[20];
     if (health < 0) health = 0;
     if (health > max_hp) health = max_hp;
@@ -2007,8 +1988,9 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     int paused = (state == ST_PAUSED) && !over;
     int garage = (state == ST_GARAGE) && !over;
     int board = (state == ST_BOARD) && !over;
-    // stats_hide: gameplay sprites hidden while paused/in garage/on board.
-    int stats_hide = paused || garage || board;
+    int shop = (state == ST_SHOP) && !over;
+    // stats_hide: gameplay sprites hidden on all borrowed-slot screens.
+    int stats_hide = paused || garage || board || shop;
 
     // Player bullets (hidden on pause map / garage panel).
     if (stats_hide) {
@@ -2177,56 +2159,72 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
             hide_sprites(MAP_HINT_SPR, 128);
         }
     } else if (garage) {
-        // Garage service panel (text only, slots 71..127; score/health in
-        // 21..29 hidden, restored on exit). Repair row, weapon row
-        // (LEFT/RIGHT switches, SPREAD needs its cache loot), cargo count
-        // + last-loot lines (step 2 loot). Total ~55 slots, fits 71..127.
+        // Garage main (text only, same borrow policy): REPAIR / SHOP / SAVE
+        // + cargo count + credit wallet. Weapon swaps moved to the shop.
         hide_sprites(SCORE_SPR, SCORE_SPR + 5);
         hide_sprites(HEALTH_SPR, HEALTH_SPR + 4);
-        int s = draw_text_raw(71, 128, 120, 30, "GARAGE");
-        if (gar_row == 0) {
-            s = draw_text_raw(s, 128, 120, 48, ">REPAIR");
-        } else {
-            s = draw_text_raw(s, 128, 120, 48, " REPAIR");
-        }
-        if (!spread_unlocked) {
-            s = draw_text_raw(s, 128, 120, 66,
-                              gar_row == 1 ? ">WPN LOCKED" : " WPN LOCKED");
-        } else if (weapon == WEAPON_STRAIGHT) {
-            s = draw_text_raw(s, 128, 120, 66,
-                              gar_row == 1 ? ">WPN STRAIGHT" : " WPN STRAIGHT");
-        } else {
-            s = draw_text_raw(s, 128, 120, 66,
-                              gar_row == 1 ? ">WPN SPREAD" : " WPN SPREAD");
-        }
+        int gr = gar_row();
+        int s = draw_text_raw(71, 128, 120, 26, "GARAGE");
+        s = draw_text_raw(s, 128, 120, 42, gr == 0 ? ">REPAIR" : " REPAIR");
+        s = draw_text_raw(s, 128, 120, 58, gr == 1 ? ">SHOP" : " SHOP");
+        s = draw_text_raw(s, 128, 120, 74, gr == 2 ? ">SAVE" : " SAVE");
         {
-            char cl[11];
+            char cl[12];
+            int cn = inv_cargo_n();
             cl[0] = ' '; cl[1] = 'C'; cl[2] = 'A'; cl[3] = 'R'; cl[4] = 'G';
             cl[5] = 'O'; cl[6] = ' ';
-            cl[7] = (char)('0' + (cargo_n > 9 ? 9 : cargo_n));
+            cl[7] = (char)('0' + (cn > 9 ? 9 : cn));
             cl[8] = '/'; cl[9] = '8'; cl[10] = 0;
-            s = draw_text_raw(s, 128, 120, 84, cl);
+            s = draw_text_raw(s, 128, 120, 90, cl);
         }
         {
-            char ll[24];
-            int ln = 0;
-            ll[ln++] = ' '; ll[ln++] = 'L'; ll[ln++] = 'O'; ll[ln++] = 'O'; ll[ln++] = 'T';
-            ll[ln++] = ' ';
-            if (last_loot == LOOT_NONE) {
-                ll[ln++] = '.'; ll[ln++] = '.'; ll[ln++] = '.'; ll[ln++] = '.';
-            } else {
-                const char *nm = loot_name(last_loot);
-                while (*nm && ln < 23) ll[ln++] = *nm++;
-            }
-            ll[ln] = 0;
-            s = draw_text_raw(s, 128, 120, 100, ll);
+            // Wallet line: CR + up to 4 digits (clamped 9999), no division.
+            char cr[12];
+            int qn = 0;
+            cr[qn++] = ' '; cr[qn++] = 'C'; cr[qn++] = 'R'; cr[qn++] = ' ';
+            int v = inv_credits();
+            int th = 0;
+            while (v >= 1000 && qn < 11) { v -= 1000; th++; }
+            if (th > 0) cr[qn++] = (char)('0' + th);
+            int hd = 0;
+            while (v >= 100 && qn < 11) { v -= 100; hd++; }
+            if (th > 0 || hd > 0) cr[qn++] = (char)('0' + hd);
+            int tn2 = 0;
+            while (v >= 10 && qn < 11) { v -= 10; tn2++; }
+            if (th > 0 || hd > 0 || tn2 > 0) cr[qn++] = (char)('0' + tn2);
+            cr[qn++] = (char)('0' + v);
+            cr[qn] = 0;
+            s = draw_text_raw(s, 128, 120, 106, cr);
         }
-        // SAVE row doubles as the exit-hint row budget-wise (B/START exits
-        // are standard across pause/board/garage; panel must fit 71..127).
-        if (gar_row == 2) {
-            s = draw_text_raw(s, 128, 120, 118, ">SAVE");
-        } else {
-            s = draw_text_raw(s, 128, 120, 118, " SAVE");
+        hide_sprites(s, 128);
+    } else if (shop) {
+        // Equipment shop (same borrow policy): wallet + 3 slot rows with
+        // cursor/preview baked into each line by garage.c. B/START exits.
+        hide_sprites(SCORE_SPR, SCORE_SPR + 5);
+        hide_sprites(HEALTH_SPR, HEALTH_SPR + 4);
+        int s = draw_text_raw(71, 128, 120, 30, "SHOP");
+        {
+            char cr[12];
+            int qn = 0;
+            cr[qn++] = ' '; cr[qn++] = 'C'; cr[qn++] = 'R'; cr[qn++] = ' ';
+            int v = inv_credits();
+            int th = 0;
+            while (v >= 1000 && qn < 11) { v -= 1000; th++; }
+            if (th > 0) cr[qn++] = (char)('0' + th);
+            int hd = 0;
+            while (v >= 100 && qn < 11) { v -= 100; hd++; }
+            if (th > 0 || hd > 0) cr[qn++] = (char)('0' + hd);
+            int tn2 = 0;
+            while (v >= 10 && qn < 11) { v -= 10; tn2++; }
+            if (th > 0 || hd > 0 || tn2 > 0) cr[qn++] = (char)('0' + tn2);
+            cr[qn++] = (char)('0' + v);
+            cr[qn] = 0;
+            s = draw_text_raw(s, 128, 120, 48, cr);
+        }
+        for (int sl = 0; sl < SLOT_COUNT; sl++) {
+            char tb[24];
+            gar_shop_text(sl, tb, 24);
+            s = draw_text_raw(s, 128, 120, 66 + sl * 16, tb);
         }
         hide_sprites(s, 128);
     } else if (board) {
@@ -2235,11 +2233,12 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         hide_sprites(SCORE_SPR, SCORE_SPR + 5);
         hide_sprites(HEALTH_SPR, HEALTH_SPR + 4);
         int s = draw_text_raw(71, 128, 120, 30, "BOARD");
-        int vt = mission_active ? mission_type : board_offer;
-        int vg = mission_active ? mission_target : board_target;
-        int vn = mission_active ? mission_needed : board_needed;
-        int vr = mission_active ? mission_reward : board_reward;
-        int vp = mission_active ? mission_progress : 0;
+        int has = mis_has();
+        int vt = has ? mis_type() : mis_otype();
+        int vg = has ? mis_target() : mis_otarget();
+        int vn = has ? mis_need() : mis_oneed();
+        int vr = mis_reward_base(vt);
+        int vp = has ? mis_prog() : 0;
         // Objective line (+ compass direction for site targets, no division).
         {
             char ob[24];
@@ -2277,8 +2276,9 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
         // (RW 350 RED +10 — fits the text pool, teaches both systems.)
         {
             int gbf = FACTION_NEUTRAL;
-            if (mission_giver >= 0 && mission_giver < locations_count())
-                gbf = locations_get(mission_giver)->faction;
+            int mgv = mis_giver();
+            if (mgv >= 0 && mgv < locations_count())
+                gbf = locations_get(mgv)->faction;
             int total = vr + ((gbf != FACTION_NEUTRAL && standing[gbf] > 0) ? STAND_BONUS : 0);
             char rl[24];
             int rn = 0;
@@ -2311,7 +2311,7 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
             pg[qn] = 0;
             s = draw_text_raw(s, 128, 120, 84, pg);
         }
-        if (!mission_active) {
+        if (!has) {
             s = draw_text_raw(s, 128, 120, 100, "A TAKE");
         } else {
             s = draw_text_raw(s, 128, 120, 100, "A DROP");

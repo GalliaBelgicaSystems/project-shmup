@@ -4,11 +4,19 @@ Status: **design only — no code change**. This doc proposes an equipment /
 capacity system for the jet: loot drops from drones, build-defining slots,
 and how it fits the GBA constraints of this project.
 
+Decided (per feedback):
+- **Pause = equipment screen**: START pauses mid-level, swap weapon / armor /
+  passives there.
+- **Roguelite death**: dying wipes the run (build + cargo + level back to 1).
+  May change in the future (save / keep-build), but v1 = full restart.
+
 ## 1. Goals
 
 - Killing drones should sometimes drop **loot**, not just score (+100).
 - The plane should have a readable **build**: weapon + armor + passive(s),
   with limited **capacity** so the player makes choices (looter-shooter feel).
+- Pause anytime to inspect and re-equip — the build screen IS the pause menu.
+- Death ends the run (roguelite): tension on every hit, no save-scumming v1.
 - Must fit the existing game: 60 fps, zero-division frame loop, ~128 OBJ
   sprites, 8x8 text banners, 3-2-1-GO level flow, FINISHED stats screen.
 - Keep the skill-based core (dodge by turning / altitude, aim with L/R):
@@ -20,6 +28,8 @@ and how it fits the GBA constraints of this project.
 - Health 100, −10 per bolt hit, heal crates (+25, 5 per map, 20 s respawn).
 - Levels: 15 kills clear a map → LEVEL FINISHED (PRECISION / TIME / PICKUPS),
   A continues with a new seeded map + palette tint.
+- START today = restart after game over only. Proposal below rebinds it:
+  START during play = pause / equipment screen; START on game-over = restart.
 - Enemies: max 3 at once, orbit the player, match altitude, red bolts.
 - Text: OBJ 8x8 font (A–Z, 0–9, `%`, `:`, `!`, `.`), banner pool sprites 71–127.
 
@@ -47,6 +57,9 @@ capacity:  ●●●●○  (4 used of 5)
 
 Why capacity and not just slots: lets a "2 big items" vs "4 small items"
 tradeoff exist without adding more UI rows.
+
+Starting kit (every run): `Straight Mk.I` (cost 1) + `Standard Plate`
+(cost 1) + empty passives. Everything else is found as loot.
 
 ## 4. Loot drops (from enemies, like a looter-shooter)
 
@@ -84,7 +97,7 @@ dies) or **stagger** (drones miss their next volley). No HP bloat on drones.
 |------|------|----------|
 | Light Alloy | 1 | −1 dmg taken every 3rd hit (rounded), +climb speed |
 | Standard Plate | 1 | +25 max HP (bar shows 125) |
-| Bulwark | 2 | −25% bolt damage taken as now? No — simpler: hit costs 5 HP not 10, −10% speed |
+| Bulwark | 2 | hit costs 5 HP not 10, −10% speed |
 | High Alt Frame | 2 | Bolts must match tighter altitude window (±32), +zoom-out |
 | Repair Weave | 2 | Regen 1 HP / 5 s up to 50 |
 
@@ -110,22 +123,55 @@ dies) or **stagger** (drones miss their next volley). No HP bloat on drones.
 - No random stats on commons (fixed cards = readable); magic/rare roll perks
   from the pool. Item names: `SCATTER MK.II`, `SCATTER MK.II *SWIFT*`.
 
-## 7. UI (GBA-feasible, reuses today's systems)
+## 7. UI — pause IS the equipment screen (GBA-feasible)
 
-- **Toast on pickup:** one-line banner `+ SCATTER MK.II` for 90 frames
-  (same `draw_text_raw` pool as GO!/FINISHED; queued, never overlaps level
-  banners — suppressed during INTRO).
-- **Hangar screen** (new, between FINISHED and next INTRO): reuse the
-  FINISHED stats layout. Lines: equipped weapon/armor/passives + capacity
-  pips; `UP/DOWN` selects a row, `LEFT/RIGHT` cycles cargo for that row,
-  `A` confirms + launches next level, `B` salvages selected cargo item.
-  All text via existing 8x8 font; item icons = recolored bullet/crate tiles
-  (no new art needed for v1).
+### 7.1 Opening / closing pause
+
+- Press **START during play** → freeze simulation (enemies, bullets, timers,
+  level_time all stop), dim is N/A on GBA so instead: hide world action
+  sprites, show the equipment panel full-screen-center.
+- Press **START again (or B)** → resume instantly, no state change.
+- SELECT inside pause still cycles nothing (reserved); weapon swap is done
+  via the panel, not the old SELECT toggle (toggle retired once loot exists).
+- Toast queue (`+ SCATTER MK.II`) is suppressed while paused; pending toasts
+  show after resume.
+
+### 7.2 Panel layout (all text via existing 8x8 font + banner pool)
+
+```
+PAUSED . EQUIPMENT        <- header line
+CAP ●●●●○  4/5            <- capacity pips (text dots, no new tiles)
+>WEAPON  SCATTER MK.II *2  <- cursor row, * = magic, ** = rare, 2 = cost
+ ARMOR   LIGHT ALLOY  1
+ PASS 1  MAGNET COIL  1
+ PASS 2  ---------- (L3)
+CARGO 5/8                 <- unequipped list, scrolls
+ START RESUME . B DROP     <- footer hints
+```
+
+- Rows: WEAPON, ARMOR, PASS 1, PASS 2 (locked until L3 shows `----------`),
+  then CARGO list below. `UP/DOWN` moves cursor, `LEFT/RIGHT` cycles which
+  cargo item is previewed for that row, `A` equips (if capacity fits —
+  else an `OVERLOAD` flash line, no swap), `B` drops/salvages the hovered
+  cargo item for score.
+- Item icons: recolored bullet/crate tiles (no new art v1); rarity shown by
+  `*` / `**` suffix (single OBJ palette limitation).
+- Stats preview: one line under cursor, e.g. `DMG 1 . FAN 3 . SPD +10%` —
+  fixed short tokens, letters + digits only (fits current font).
+
+### 7.3 Hangar (between levels) = same panel, different header
+
+- FINISHED → `A` → **HANGAR** (same equipment UI, header `HANGAR . LEVEL 2`).
+  Player MUST press `A` (confirm) to launch next INTRO; START also confirms.
+- This keeps one code path: `ST_PAUSE` and `ST_HANGAR` share the draw/input
+  code, only the backdrop differs (frozen battlefield vs stats screen).
+
+### 7.4 HUD + FINISHED additions
+
 - **HUD:** weapon icons row already exists (1 vs 3 pips). Extend: armor =
-  small shield pip next to health; passives = 2 dots under score. Rarity =
-  text color impossible (one palette) → use `*` suffix for magic, `**` rare.
-- **FINISHED screen:** add one line `LOOT 2` next to PICKUPS, and list the
-  best item found (`BEST SCATTER MK.II *`).
+  small shield pip next to health; passives = 2 dots under score.
+- **FINISHED screen:** add `LOOT 2` next to PICKUPS, and best item found
+  (`BEST SCATTER MK.II *`).
 
 ## 8. Balance targets (tunable, division-free friendly)
 
@@ -137,35 +183,39 @@ dies) or **stagger** (drones miss their next volley). No HP bloat on drones.
 - Power ceiling: best build clears ~30% faster than commons-only; drones
   scale +5% speed per level to keep pressure (existing SPAWN_CAP stays 3).
 
-## 9. Persistence (proposal, not promised)
+## 9. Death = roguelite restart (decided v1)
 
-- SRAM save (`jet.sav` exists in build/ but unused): store equipped build +
-  cargo (item IDs only, ~16 bytes) + unlocked passive slot + capacity.
-  `SELECT+START` on title/GO screen = wipe save. No mid-level saving.
-- If SRAM is cut: builds last the session; FINISHED screen shows a 12-char
-  **build code** (letters only, existing font) the player can re-enter —
-  password-style, zero storage needed.
+- Dying (HP 0) → GAME OVER screen → START wipes **everything**: equipped
+  build, cargo, score, level → fresh run at LEVEL 1 with the starting kit.
+- No SRAM save, no build codes, no keep-equipped in v1. Rationale: pausing
+  to re-equip mid-run is already the strategic layer; death must have teeth.
+- Future (explicitly parked): half-cargo keep, SRAM save (`jet.sav`), or
+  12-char build-code password. Revisit only after pause-equip screen ships.
+- Kill stats (PRECISION / TIME / PICKUPS per level) still show on FINISHED
+  during the run; lifetime-run totals show on GAME OVER
+  (`KILLS 47 . LOOT 6 . BEST SCATTER MK.II *`).
 
 ## 10. Implementation sketch (for later, not this doc's change)
 
 - `item_defs.h`: ~24 `ItemDef { slot, cost, rarity weights, behavior fn id }`.
 - `loot.c`: drop roll on kill, crate entity (reuse pickup arrays + tint),
-  toast queue, hangar state (`ST_HANGAR` between FINISHED and INTRO).
+  toast queue, pause/hangar states (`ST_PAUSE` freezes update, shares draw
+  with `ST_HANGAR` between FINISHED and INTRO).
 - `build.c`: equipped[4], cargo[8], capacity check, stat aggregation
   (all integer, precomputed on equip — zero per-frame division).
 - Frame-loop impact: bullet fire path reads cached weapon def; collision
   reads cached armor def; passives are multipliers folded at equip time.
   Estimated +100–200 ARM cycles/frame worst case — fits the IWRAM budget.
+- Input map: START edge toggles `ST_PLAY <-> ST_PAUSE`; game-over START =
+  full `clear_field()` + starting kit (already the pattern in `game_update`).
 
-## 11. Open questions
+## 11. Open questions (updated)
 
-1. Weapon as loot vs SELECT toggle: remove toggle entirely once a 2nd
-   weapon drops (recommended), or keep toggle as "sidearm"? 
+1. ~~Weapon as loot vs SELECT toggle~~ → decided: loot replaces toggle.
 2. Heal crates vs loot crates sharing the 5-pickup renderer: separate spawn
    budget or shared? (Recommend shared cap 6, heals keep priority.)
 3. Second passive slot at L3 vs capacity 5 at L2 — both, or pick one
-   progression axis for v1?
-4. Permadeath of build on game over: keep equipment (friendly) or drop half
-   cargo (looter stakes)? Recommend keep-equipped / drop-half-cargo.
+   progression axis for v1? (Current: both, staggered; cut if UI overflows.)
+4. ~~Permadeath vs keep-build~~ → decided v1: full wipe (roguelite).
 5. Sound: no audio driver yet — pickup toast silent, or blip via REG_SOUND?
    (Out of scope for this doc.)

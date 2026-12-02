@@ -15,6 +15,11 @@ Overhead fighter-jet tech demo for Game Boy Advance.
 - B: fire (hold for autofire)
 - SELECT: cycle weapon (straight bolts / 3-way spread; top-centre icons show it: 1 = straight, 3 = spread)
 - START: restart after game over
+- A: continue after LEVEL FINISHED stats
+
+Each level opens with a LEVEL banner + 3, 2, 1, GO! countdown (player frozen).
+Clearing all 15 drones shows LEVEL FINISHED with PRECISION (hits/shots),
+TIME (mm:ss to beat the level) and PICKUPS taken — press A for the next level.
 
 The jet is centred on screen. Dpad strafes it around like a helicopter/tank,
 // L/R rotate the airframe (and bullet direction), A+Up/Down changes altitude,

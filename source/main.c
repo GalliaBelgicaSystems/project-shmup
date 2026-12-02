@@ -198,7 +198,7 @@ int main(void) {
 
     for (;;) {
         u16 keys = gba_read_keys();
-        if (!game_is_over()) {
+        if (game_is_playing()) {
             player_update(&player, keys);
         }
         if (game_update(&player, keys)) {

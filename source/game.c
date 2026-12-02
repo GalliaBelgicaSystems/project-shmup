@@ -15,9 +15,12 @@
 //   71..73 : weapon indicator (8x8 bullet icons, palbank 0, prio 0): 1 icon = straight, 3 = spread
 //   74..78 : heal pickups (blue P crate, 16x16, palbank 0, prio 1)
 //   79..83 : pickup arrows (16x16 affine groups 1..5, palbank 0, prio 0)
+//   84..127: banner text (8x8 letters/digits, prio 0); during LEVEL FINISHED
+//            sprites 71..83 are reused as text overflow (weapon/pickups hidden)
 //
 // OBJ tiles 16..50 and palette slots 5..11, 15 belong to this module;
 // jet art keeps tiles 0..15 and palette slots 0..4.
+// Text font adds tiles 51..79 (A-Z, ':', '!', '.').
 #include "game.h"
 #include "math_fp.h"
 
@@ -55,11 +58,26 @@
 #define WEAPON_SPR         71   // 3 bullet icons showing current weapon
 #define PICKUP_SPR         74   // 5 heal crates (16x16)
 #define ARROW_SPR          79   // 5 edge arrows (16x16 affine)
-#define OAM_USED_COUNT     84   // padded to multiple of 4 (covers sprites 0..83)
+#define TEXT_SPR           84   // banner text pool (44 sprites: 84..127)
+#define TEXT_SPR_COUNT     44
+#define OAM_USED_COUNT     128  // full shadow OAM incl. banner text
 
 #define MAX_PICKUPS        5
 #define PICKUP_TILE        43   // 16x16: tiles 43..46 (blue P crate, row3 col2)
 #define ARROW_TILE         47   // 16x16 pointer (row1 col4), points up at rest (tiles 47..50)
+#define LETTER_BASE        51   // 'A'..'Z' -> tiles 51..76
+#define TILE_COLON         77
+#define TILE_EXCL          78
+#define TILE_DOT           79
+
+// ── Level flow: LEVEL X banner, 3-2-1 countdown, GO!, play, FINISHED stats, A continues.
+#define ST_INTRO           0
+#define ST_PLAY            1
+#define ST_FINISHED        2
+#define INTRO_LEVEL_FRAMES 120  // "LEVEL X" shown
+#define INTRO_COUNT_FRAMES 60   // each of "3", "2", "1"
+#define INTRO_GO_FRAMES    60   // "GO!" shown
+#define INTRO_TOTAL_FRAMES (INTRO_LEVEL_FRAMES + 3 * INTRO_COUNT_FRAMES + INTRO_GO_FRAMES)
 #define HEAL_AMOUNT        25   // health per pickup, capped at 100
 #define PICKUP_RADIUS_SQ   (14 * 14)
 #define PICKUP_RESPAWN_FRAMES (20 * 60) // 20 seconds at 60 fps
@@ -121,6 +139,15 @@ static int active_pickups;
 static int level;
 static int kills_this_level;
 static u32 world_seed;
+static int state;            // ST_INTRO / ST_PLAY / ST_FINISHED
+static int state_timer;      // frames spent in ST_INTRO
+static int level_time;       // PLAY frames this level (for TIME stat)
+static int shots_fired;      // player bullets fired this level (for PRECISION stat)
+static int shots_hit;        // player bullets that killed a drone this level
+static int pickups_taken;    // heal crates collected this level
+static int fin_prec;         // frozen PRECISION % shown on FINISHED screen
+static int fin_secs;         // frozen TIME seconds shown on FINISHED screen
+static int fin_pickups;      // frozen PICKUPS count shown on FINISHED screen
 
 static u32 score;
 static int health;
@@ -162,6 +189,39 @@ static const u8 FONT[11][8] = {
     {0x0E, 0x11, 0x11, 0x1F, 0x01, 0x02, 0x0C, 0x00}, // 9
     {0x19, 0x1A, 0x04, 0x04, 0x08, 0x13, 0x13, 0x00}, // %
 };
+
+// 5x7 letter font (rows 0..6, row 7 blank) for banner/stats text.
+static const u8 LETTERS[26][7] = {
+    {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, // A
+    {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, // B
+    {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}, // C
+    {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E}, // D
+    {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, // E
+    {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}, // F
+    {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}, // G
+    {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, // H
+    {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, // I
+    {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C}, // J
+    {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}, // K
+    {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}, // L
+    {0x11, 0x1B, 0x1B, 0x1B, 0x11, 0x11, 0x11}, // M
+    {0x11, 0x19, 0x19, 0x15, 0x13, 0x13, 0x11}, // N
+    {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, // O
+    {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}, // P
+    {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}, // Q
+    {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, // R
+    {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}, // S
+    {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, // T
+    {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, // U
+    {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}, // V
+    {0x11, 0x11, 0x11, 0x1B, 0x1B, 0x1B, 0x11}, // W
+    {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, // X
+    {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, // Y
+    {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}, // Z
+};
+static const u8 GLYPH_COLON[7] = { 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00 };
+static const u8 GLYPH_EXCL[7]  = { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 };
+static const u8 GLYPH_DOT[7]   = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
 
 static void tile_plot(int tile, int x, int y, int col) {
     int at = tile * 16 + y * 2 + (x >> 2);
@@ -236,7 +296,7 @@ static void build_pickup_tiles(void) {
 }
 
 static void build_tiles(void) {
-    dma3_fill32(&OBJ_VRAM[16 * 16], 0, (35 * 16) / 2); // clear tiles 16..50
+    dma3_fill32(&OBJ_VRAM[16 * 16], 0, (64 * 16) / 2); // clear tiles 16..79
 #ifdef HAVE_GAME_ART
     dma3_copy16(&OBJ_VRAM[16 * 16], GAME_SPR_TILES, 256);
 #else
@@ -259,6 +319,22 @@ static void build_tiles(void) {
                     tile_plot(DIGIT_TILE + g, x, y, g == 10 ? 6 : 15);
                 }
             }
+        }
+    }
+    for (int g = 0; g < 26; g++) {
+        for (int y = 0; y < 7; y++) {
+            for (int x = 0; x < 5; x++) {
+                if ((LETTERS[g][y] >> (4 - x)) & 1) {
+                    tile_plot(LETTER_BASE + g, x, y, 15);
+                }
+            }
+        }
+    }
+    for (int y = 0; y < 7; y++) {
+        for (int x = 0; x < 5; x++) {
+            if ((GLYPH_COLON[y] >> (4 - x)) & 1) tile_plot(TILE_COLON, x, y, 15);
+            if ((GLYPH_EXCL[y] >> (4 - x)) & 1)  tile_plot(TILE_EXCL, x, y, 15);
+            if ((GLYPH_DOT[y] >> (4 - x)) & 1)   tile_plot(TILE_DOT, x, y, 15);
         }
     }
     for (int y = 0; y < 8; y++) {
@@ -306,6 +382,50 @@ static void tint_level_palette(int lvl) {
     }
 }
 
+static void reset_level_stats(void) {
+    level_time = 0;
+    shots_fired = 0;
+    shots_hit = 0;
+    pickups_taken = 0;
+    fin_prec = 0;
+    fin_secs = 0;
+    fin_pickups = 0;
+}
+
+static void start_intro(void) {
+    state = ST_INTRO;
+    state_timer = 0;
+}
+
+// Freeze PRECISION/TIME/PICKUPS for the FINISHED screen (division-free).
+static void finish_level(void) {
+    int prec = 0;
+    if (shots_fired > 0) {
+        int num = shots_hit * 100;
+        while (num >= shots_fired) {
+            num -= shots_fired;
+            prec++;
+        }
+        if (prec > 100) prec = 100;
+    }
+    fin_prec = prec;
+    int t = level_time;
+    int secs = 0;
+    while (t >= 60) {
+        t -= 60;
+        secs++;
+    }
+    fin_secs = secs;
+    fin_pickups = pickups_taken;
+    for (int i = 0; i < MAX_BULLETS; i++) bullets[i].life = 0;
+    for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
+    for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = 0;
+    active_bullets = 0;
+    active_ebullets = 0;
+    active_enemies = 0;
+    state = ST_FINISHED;
+}
+
 static void advance_level(void) {
     level++;
     kills_this_level = 0;
@@ -314,10 +434,16 @@ static void advance_level(void) {
     tint_level_palette(level);
     for (int i = 0; i < MAX_BULLETS; i++) bullets[i].life = 0;
     for (int i = 0; i < MAX_EBULLETS; i++) ebullets[i].life = 0;
+    for (int i = 0; i < MAX_ENEMIES; i++) enemies[i].active = 0;
     active_bullets = 0;
     active_ebullets = 0;
+    active_enemies = 0;
+    invuln = 0;
+    cool = 0;
     spawn_pickups();
     spawn_timer = SPAWN_EVERY;
+    reset_level_stats();
+    start_intro();
 }
 
 static void spawn_pickups(void) {
@@ -357,6 +483,8 @@ static void clear_field(void) {
     health_dirty = 1;
     weapon = WEAPON_STRAIGHT;
     prev_keys = 0;
+    reset_level_stats();
+    start_intro();
 }
 
 void game_init(void) {
@@ -433,6 +561,10 @@ int game_is_over(void) {
     return over;
 }
 
+int game_is_playing(void) {
+    return !over && state == ST_PLAY;
+}
+
 // ── Per-frame simulation helpers (inlined into IWRAM ARM game_update)
 static inline void fire_one_bullet(s32 px, s32 py, s32 yaw, int palt) {
     for (int i = 0; i < MAX_BULLETS; i++) {
@@ -446,6 +578,7 @@ static inline void fire_one_bullet(s32 px, s32 py, s32 yaw, int palt) {
         bullets[i].life = BULLET_LIFE;
         bullets[i].alt = (u8)palt;
         active_bullets++;
+        shots_fired++;
         return;
     }
 }
@@ -598,6 +731,7 @@ static inline void check_collisions(s32 px, s32 py, int palt) {
                     e->active = 0;
                     active_enemies--;
                     kills_this_level++;
+                    shots_hit++;
                     score += KILL_SCORE;
                     if (score > MAX_SCORE) score = MAX_SCORE;
                     score_dirty = 1;
@@ -647,6 +781,23 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
         prev_keys = keys;
         return 0;
     }
+    if (state == ST_INTRO) {
+        // Countdown banner: player frozen, no spawning or firing.
+        if (++state_timer >= INTRO_TOTAL_FRAMES) {
+            state = ST_PLAY;
+            level_time = 0;
+        }
+        prev_keys = keys;
+        return 0;
+    }
+    if (state == ST_FINISHED) {
+        // Stats screen: wait for A to continue to the next level.
+        if ((keys & KEY_A) && !(prev_keys & KEY_A)) {
+            advance_level();
+        }
+        prev_keys = keys;
+        return 0;
+    }
     // SELECT cycles weapon on press edge.
     if ((keys & KEY_SELECT) && !(prev_keys & KEY_SELECT)) {
         weapon++;
@@ -684,14 +835,16 @@ int IWRAM_CODE game_update(const PlayerState *p, u16 keys) {
                 pickup_active[i] = 0;
                 pickup_timer[i] = PICKUP_RESPAWN_FRAMES;
                 active_pickups--;
+                pickups_taken++;
                 health += HEAL_AMOUNT;
                 if (health > 100) health = 100;
                 health_dirty = 1;
             }
         }
     }
+    level_time++;
     if (kills_this_level >= LEVEL_ENEMIES && active_enemies == 0) {
-        advance_level();
+        finish_level();
     }
     if (active_pickups < MAX_PICKUPS) {
         for (int i = 0; i < MAX_PICKUPS; i++) {
@@ -779,6 +932,89 @@ static IWRAM_CODE void update_health_hud(void) {
     health_dirty = 0;
 }
 
+// ── Banner / stats text (OBJ 8x8 glyphs, white, prio 0)
+static inline int char_tile(char c) {
+    if (c >= '0' && c <= '9') return DIGIT_TILE + (c - '0');
+    if (c == '%') return PCT_TILE;
+    if (c >= 'A' && c <= 'Z') return LETTER_BASE + (c - 'A');
+    if (c == ':') return TILE_COLON;
+    if (c == '!') return TILE_EXCL;
+    if (c == '.') return TILE_DOT;
+    return -1;
+}
+
+static inline int str_len(const char *s) {
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+// Draw a centred string; consumes one OAM slot per char (hidden if space).
+// Returns the first free sprite after the string (clamped to oam_end).
+static inline int draw_text_raw(int oam_start, int oam_end, int cx, int y, const char *s) {
+    int n = str_len(s);
+    if (n <= 0) return oam_start;
+    int w = n * 9 - 1;
+    int x0 = cx - w / 2;
+    int i;
+    for (i = 0; i < n; i++) {
+        int slot = oam_start + i;
+        if (slot >= oam_end) break;
+        int tile = char_tile(s[i]);
+        if (tile < 0) {
+            oam_buf[slot].attr0 = ATTR0_HIDE;
+            continue;
+        }
+        oam_set(slot, x0 + i * 9, y, tile, ATTR1_SIZE_8, 0, 0);
+    }
+    return oam_start + (i < n ? i : n);
+}
+
+static inline void hide_sprites(int from, int to) {
+    for (int i = from; i < to; i++) oam_buf[i].attr0 = ATTR0_HIDE;
+}
+
+// Division-free unsigned decimal into buf (no libc). Returns length.
+static inline int utoa_divfree(char *buf, unsigned v) {
+    char tmp[10];
+    int n = 0;
+    if (v == 0) {
+        buf[0] = '0';
+        return 1;
+    }
+    static const unsigned POW10[] = {
+        1000000000u, 100000000u, 10000000u, 1000000u,
+        100000u, 10000u, 1000u, 100u, 10u, 1u
+    };
+    int started = 0;
+    for (int i = 0; i < 10; i++) {
+        unsigned p10 = POW10[i];
+        unsigned d = 0;
+        while (v >= p10) {
+            v -= p10;
+            d++;
+        }
+        if (d != 0) started = 1;
+        if (started) tmp[n++] = (char)('0' + d);
+    }
+    for (int i = 0; i < n; i++) buf[i] = tmp[i];
+    return n;
+}
+
+// "LEVEL <n>" (intro) / "LEVEL <n> FINISHED" (stats) into buf. Returns length.
+static inline int build_level_line(char *buf, int lvl, int finished) {
+    static const char PRE[] = { 'L', 'E', 'V', 'E', 'L', ' ' };
+    static const char POST[] = { ' ', 'F', 'I', 'N', 'I', 'S', 'H', 'E', 'D' };
+    int n = 0;
+    for (int i = 0; i < 6; i++) buf[n++] = PRE[i];
+    n += utoa_divfree(buf + n, (unsigned)lvl);
+    if (finished) {
+        for (int i = 0; i < 9; i++) buf[n++] = POST[i];
+    }
+    buf[n] = 0;
+    return n;
+}
+
 void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     // Precompute zoomed inverse-rotation basis (4.12 fixed) once for the whole frame.
     s32 cam_c = icos(p->cam_yaw);
@@ -806,8 +1042,15 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
 
     draw_shadow(PLAYER_SHADOW_SPR, JX, JY, p->alt);
 
-    // Player bullets.
+    int finished = (state == ST_FINISHED) && !over;
+    int intro = (state == ST_INTRO) && !over;
+
+    // Player bullets (hidden on the FINISHED stats screen).
+    if (finished) {
+        hide_sprites(BULLET_SPR, BULLET_SPR + MAX_BULLETS);
+    }
     for (int i = 0; i < MAX_BULLETS; i++) {
+        if (finished) break;
         const Bullet *b = &bullets[i];
         if (!b->life) {
             oam_buf[BULLET_SPR + i].attr0 = ATTR0_HIDE;
@@ -821,7 +1064,11 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     }
 
     // Enemy bullets (red palette bank 1).
+    if (finished) {
+        hide_sprites(EBULLET_SPR, EBULLET_SPR + MAX_EBULLETS);
+    }
     for (int i = 0; i < MAX_EBULLETS; i++) {
+        if (finished) break;
         const Bullet *b = &ebullets[i];
         if (!b->life) {
             oam_buf[EBULLET_SPR + i].attr0 = ATTR0_HIDE;
@@ -835,7 +1082,12 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     }
 
     // Heal pickups: on-screen crate, off-screen clamped rotating arrow.
+    // (slots reused for FINISHED stats text, so hidden there).
+    if (finished) {
+        hide_sprites(PICKUP_SPR, ARROW_SPR + MAX_PICKUPS);
+    }
     for (int i = 0; i < MAX_PICKUPS; i++) {
+        if (finished) break;
         if (!pickup_active[i]) {
             oam_buf[PICKUP_SPR + i].attr0 = ATTR0_HIDE;
             oam_buf[ARROW_SPR + i].attr0 = ATTR0_HIDE;
@@ -870,7 +1122,12 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     }
 
     // Enemies + ground shadows.
+    if (finished) {
+        hide_sprites(ENEMY_SPR, ENEMY_SPR + MAX_ENEMIES);
+        hide_sprites(SHADOW_SPR, SHADOW_SPR + MAX_ENEMIES);
+    }
     for (int i = 0; i < MAX_ENEMIES; i++) {
+        if (finished) break;
         const Enemy *e = &enemies[i];
         if (!e->active) {
             oam_buf[ENEMY_SPR + i].attr0 = ATTR0_HIDE;
@@ -890,18 +1147,98 @@ void IWRAM_CODE game_prepare_draw(const PlayerState *p) {
     if (health_dirty) update_health_hud();
 
     // Weapon indicator (top-centre): 1 bullet icon = straight, 3 = spread.
-    if (weapon == WEAPON_SPREAD) {
-        oam_set(WEAPON_SPR + 0, 108, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
-        oam_set(WEAPON_SPR + 1, 116, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
-        oam_set(WEAPON_SPR + 2, 124, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
-    } else {
-        oam_set(WEAPON_SPR + 0, 116, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
-        oam_buf[WEAPON_SPR + 1].attr0 = ATTR0_HIDE;
-        oam_buf[WEAPON_SPR + 2].attr0 = ATTR0_HIDE;
+    // Hidden on FINISHED (slots reused for stats text).
+    if (!finished) {
+        if (weapon == WEAPON_SPREAD) {
+            oam_set(WEAPON_SPR + 0, 108, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
+            oam_set(WEAPON_SPR + 1, 116, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
+            oam_set(WEAPON_SPR + 2, 124, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
+        } else {
+            oam_set(WEAPON_SPR + 0, 116, 4, BULLET_TILE, ATTR1_SIZE_8, 0, 0);
+            oam_buf[WEAPON_SPR + 1].attr0 = ATTR0_HIDE;
+            oam_buf[WEAPON_SPR + 2].attr0 = ATTR0_HIDE;
+        }
     }
 
     int my = 140 - ((p->alt * 112) >> 8);
     oam_buf[MARK_SPR].attr0 = (u16)((u32)my & ATTR0_Y_MASK);
+
+    // ── Banners: intro countdown, finished stats, game over.
+    if (over) {
+        int s = draw_text_raw(TEXT_SPR, 128, 120, 56, "GAME OVER");
+        if ((frame >> 4) & 1u) {
+            s = draw_text_raw(s, 128, 120, 80, "PRESS START");
+        }
+        hide_sprites(s, 128);
+    } else if (intro) {
+        char buf[24];
+        const char *s;
+        int t = state_timer;
+        if (t < INTRO_LEVEL_FRAMES) {
+            build_level_line(buf, level, 0);
+            s = buf;
+        } else if (t < INTRO_LEVEL_FRAMES + INTRO_COUNT_FRAMES) {
+            s = "3";
+        } else if (t < INTRO_LEVEL_FRAMES + 2 * INTRO_COUNT_FRAMES) {
+            s = "2";
+        } else if (t < INTRO_LEVEL_FRAMES + 3 * INTRO_COUNT_FRAMES) {
+            s = "1";
+        } else {
+            s = "GO!";
+        }
+        int next = draw_text_raw(TEXT_SPR, 128, 120, 70, s);
+        hide_sprites(next, 128);
+    } else if (finished) {
+        char l1[24], l2[20], l3[16], l4[16];
+        build_level_line(l1, level, 1);
+        // PRECISION <n>%
+        {
+            static const char PRE[] = { 'P', 'R', 'E', 'C', 'I', 'S', 'I', 'O', 'N', ' ' };
+            int n = 0;
+            for (int i = 0; i < 10; i++) l2[n++] = PRE[i];
+            n += utoa_divfree(l2 + n, (unsigned)fin_prec);
+            l2[n++] = '%';
+            l2[n] = 0;
+        }
+        // TIME MM:SS (division-free)
+        {
+            int mm = 0;
+            int ss = fin_secs;
+            while (ss >= 60) {
+                ss -= 60;
+                mm++;
+            }
+            while (mm >= 100) mm -= 100;
+            int m1 = 0, s1 = 0;
+            int mv = mm, sv = ss;
+            while (mv >= 10) { mv -= 10; m1++; }
+            while (sv >= 10) { sv -= 10; s1++; }
+            l3[0] = 'T'; l3[1] = 'I'; l3[2] = 'M'; l3[3] = 'E'; l3[4] = ' ';
+            l3[5] = (char)('0' + m1); l3[6] = (char)('0' + mv);
+            l3[7] = ':';
+            l3[8] = (char)('0' + s1); l3[9] = (char)('0' + sv);
+            l3[10] = 0;
+        }
+        // PICKUPS <n>
+        {
+            static const char PRE[] = { 'P', 'I', 'C', 'K', 'U', 'P', 'S', ' ' };
+            int n = 0;
+            for (int i = 0; i < 8; i++) l4[n++] = PRE[i];
+            n += utoa_divfree(l4 + n, (unsigned)fin_pickups);
+            l4[n] = 0;
+        }
+        int s = WEAPON_SPR;
+        s = draw_text_raw(s, 128, 120, 28, l1);
+        s = draw_text_raw(s, 128, 120, 48, l2);
+        s = draw_text_raw(s, 128, 120, 64, l3);
+        s = draw_text_raw(s, 128, 120, 80, l4);
+        if ((frame >> 4) & 1u) {
+            s = draw_text_raw(s, 128, 120, 104, "PRESS A");
+        }
+        hide_sprites(s, 128);
+    } else {
+        hide_sprites(TEXT_SPR, 128);
+    }
 }
 
 // Called immediately after VBlank starts: single 32-bit DMA3 copy (~288 cycles).

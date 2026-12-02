@@ -31,3 +31,4 @@ int  IWRAM_CALL game_update(const PlayerState *p, u16 keys);
 void IWRAM_CALL game_prepare_draw(const PlayerState *p);
 void IWRAM_CALL game_commit_draw(void);
 int  game_is_over(void);
+int  game_is_playing(void);
